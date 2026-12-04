@@ -305,7 +305,7 @@ struct bl_udc {
     struct bl_ep_state out_ep[USB_NUM_BIDIR_ENDPOINTS]; /*!< OUT endpoint parameters            */
 } g_bl_udc;
 
-static USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t g_setup_buffer[8];
+static USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint32_t g_setup_buffer[2];
 
 #ifdef CONFIG_USBDEV_TEST_MODE
 static USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t g_test_packet_buffer[53];
@@ -1321,17 +1321,54 @@ void USBD_IRQHandler(uint8_t busid)
 
     if (glb_intstatus & USB_DEV_INT) {
         dev_intstatus = getreg32(BFLB_USB_BASE + USB_DEV_IGR_OFFSET);
+        if (dev_intstatus & USB_INT_G2) {
+            subgroup_intstatus = bflb_usb_get_source_group_intstatus(2);
+            if (subgroup_intstatus & USBRST_INT) {
+                /* RESET invalidates pending SETUP, suspend and completion
+                 * events. Handle it before dispatching any transfer callbacks. */
+                bflb_usb_source_group_int_clear(2, subgroup_intstatus);
+
+                bflb_usb_reset_fifo(USB_FIFO_F0);
+                bflb_usb_reset_fifo(USB_FIFO_F1);
+                bflb_usb_reset_fifo(USB_FIFO_F2);
+                bflb_usb_reset_fifo(USB_FIFO_F3);
+#if defined(BL616D) || defined(BL616L)
+                bflb_usb_reset_fifo(USB_FIFO_F4);
+                bflb_usb_reset_fifo(USB_FIFO_F5);
+                bflb_usb_reset_fifo(USB_FIFO_F6);
+                bflb_usb_reset_fifo(USB_FIFO_F7);
+#endif
+                bflb_usb_reset_fifo(USB_FIFO_CXF);
+                bflb_usb_source_group_int_clear(3, 0xffffffff);
+
+                regval = getreg32(BFLB_USB_BASE + USB_DEV_SMT_OFFSET);
+                regval &= ~USB_SOFMT_MASK;
+#ifdef CONFIG_USB_HS
+                regval |= USB_SOF_TIMER_MASK_AFTER_RESET_HS;
+#else
+                regval |= USB_SOF_TIMER_MASK_AFTER_RESET_FS;
+#endif
+                putreg32(regval, BFLB_USB_BASE + USB_DEV_SMT_OFFSET);
+
+                arch_memset(&g_bl_udc, 0, sizeof(g_bl_udc));
+                usbd_event_reset_handler(busid);
+                return;
+            }
+        }
         if (dev_intstatus & USB_INT_G0) {
             subgroup_intstatus = bflb_usb_get_source_group_intstatus(0);
 
             if (subgroup_intstatus & USB_CX_SETUP_INT) {
-                bflb_usb_vdma_start_read(USB_FIFO_CXF, g_setup_buffer, 8);
-                while (getreg32(BFLB_USB_BASE + USB_VDMA_CXFPS1_OFFSET) & USB_VDMA_START_CXF) {
-                }
-
+                /* A new SETUP supersedes the previous control transfer. Do not
+                 * attribute its pending DMA completion to the new request. */
+                g_bl_udc.in_ep[0].ep_active = false;
+                g_bl_udc.out_ep[0].ep_active = false;
                 bflb_usb_source_group_int_clear(3, USB_VDMA_CMPLT_CXF);
 
-                usbd_event_ep0_setup_complete_handler(busid, g_setup_buffer);
+                /* SETUP is already in CXFIFO. Read its two words directly,
+                 * without waiting indefinitely for VDMA inside the USB ISR. */
+                bflb_usb_get_setup_packet(g_setup_buffer);
+                usbd_event_ep0_setup_complete_handler(busid, (uint8_t *)g_setup_buffer);
             }
         }
         if (dev_intstatus & USB_INT_G1) {
@@ -1379,33 +1416,6 @@ void USBD_IRQHandler(uint8_t busid)
 
                 bflb_usb_source_group_int_clear(2, USB_RX0BYTE_INT);
             }
-            if (subgroup_intstatus & USBRST_INT) {
-                bflb_usb_source_group_int_clear(2, USBRST_INT);
-
-                bflb_usb_reset_fifo(USB_FIFO_F0);
-                bflb_usb_reset_fifo(USB_FIFO_F1);
-                bflb_usb_reset_fifo(USB_FIFO_F2);
-                bflb_usb_reset_fifo(USB_FIFO_F3);
-#if defined(BL616D) || defined(BL616L)
-                bflb_usb_reset_fifo(USB_FIFO_F4);
-                bflb_usb_reset_fifo(USB_FIFO_F5);
-                bflb_usb_reset_fifo(USB_FIFO_F6);
-                bflb_usb_reset_fifo(USB_FIFO_F7);
-#endif
-                bflb_usb_reset_fifo(USB_FIFO_CXF);
-
-                regval = getreg32(BFLB_USB_BASE + USB_DEV_SMT_OFFSET);
-                regval &= ~USB_SOFMT_MASK;
-#ifdef CONFIG_USB_HS
-                regval |= USB_SOF_TIMER_MASK_AFTER_RESET_HS;
-#else
-                regval |= USB_SOF_TIMER_MASK_AFTER_RESET_FS;
-#endif
-                putreg32(regval, BFLB_USB_BASE + USB_DEV_SMT_OFFSET);
-
-                arch_memset(&g_bl_udc, 0, sizeof(g_bl_udc));
-                usbd_event_reset_handler(busid);
-            }
         }
         if (dev_intstatus & USB_INT_G3) {
             subgroup_intstatus = bflb_usb_get_source_group_intstatus(3);
@@ -1415,7 +1425,7 @@ void USBD_IRQHandler(uint8_t busid)
                     g_bl_udc.in_ep[0].ep_active = false;
                     g_bl_udc.in_ep[0].actual_xfer_len = g_bl_udc.in_ep[0].xfer_len - bflb_usb_vdma_get_remain_size(USB_FIFO_CXF);
                     usbd_event_ep_in_complete_handler(busid, 0x80, g_bl_udc.in_ep[0].actual_xfer_len);
-                } else {
+                } else if (g_bl_udc.out_ep[0].ep_active) {
                     g_bl_udc.out_ep[0].ep_active = false;
                     g_bl_udc.out_ep[0].actual_xfer_len = g_bl_udc.out_ep[0].xfer_len - bflb_usb_vdma_get_remain_size(USB_FIFO_CXF);
                     usbd_event_ep_out_complete_handler(busid, 0x00, g_bl_udc.out_ep[0].actual_xfer_len);
@@ -1425,6 +1435,9 @@ void USBD_IRQHandler(uint8_t busid)
             for (uint8_t i = 0; i < USB_MAX_EP_EXCLUDE_EP0; i++) {
                 if (subgroup_intstatus & (1 << (i + 1))) {
                     ep_idx = bflb_usb_get_fifo_ep(i);
+                    if (ep_idx == 0 || ep_idx >= USB_NUM_BIDIR_ENDPOINTS) {
+                        continue;
+                    }
                     if (g_bl_udc.in_ep[ep_idx].ep_active) {
                         g_bl_udc.in_ep[ep_idx].ep_active = 0;
                         g_bl_udc.in_ep[ep_idx].actual_xfer_len = g_bl_udc.in_ep[ep_idx].xfer_len - bflb_usb_vdma_get_remain_size(i);
@@ -1432,7 +1445,8 @@ void USBD_IRQHandler(uint8_t busid)
                     } else if (g_bl_udc.out_ep[ep_idx].ep_active) {
                         g_bl_udc.out_ep[ep_idx].ep_active = 0;
                         g_bl_udc.out_ep[ep_idx].actual_xfer_len = g_bl_udc.out_ep[ep_idx].xfer_len - bflb_usb_vdma_get_remain_size(i);
-                        usbd_event_ep_out_complete_handler(busid, ep_idx & 0x7f, g_bl_udc.out_ep[ep_idx].actual_xfer_len);
+                        usbd_event_ep_out_complete_handler(busid, ep_idx & 0x7f,
+                                                           g_bl_udc.out_ep[ep_idx].actual_xfer_len);
                     }
                 }
             }
