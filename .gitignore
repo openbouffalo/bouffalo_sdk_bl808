@@ -23,3 +23,4 @@ chiptest
 **/img_create_iot
 docs/zh/_static/**
 tools/CI
+tools/bflb_tools/bouffalo_flash_cube/chips/bl808/efuse_bootheader/flash_para.bin
