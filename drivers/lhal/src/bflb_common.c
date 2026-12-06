@@ -3,6 +3,9 @@
 
 #include "bflb_ef_ctrl.h"
 #include "bflb_flash.h"
+#if defined(BL808) && defined(CPU_D0)
+#include "bl808_memorymap.h"
+#endif
 
 #define BFLB_COMMON_UINT32_BIT_LEN  (32)
 #define BFLB_COMMON_UINT64_BIT_LEN  (64)
@@ -336,16 +339,8 @@ bool bflb_check_cache_addr(const void *addr)
 {
     uintptr_t a = (uintptr_t)addr;
 
-    /* D0's local SRAM (itcm/dtcm/ram/heap, per the flash_d0.ld memory map)
-     * lives in the 512KB block based at 0x3eff0000 and is covered by the
-     * D0 core's D-cache. Unlike the M0 core, D0 has no separate
-     * cacheable/non-cacheable physical alias for this block -- cache
-     * coherency with other bus masters (e.g. DMA) must be maintained with
-     * explicit clean/invalidate operations instead of address aliasing. */
-    if (a >= 0x3EFF0000UL && a < (0x3EFF0000UL + 0x80000UL)) {
-        return true;
-    }
-    return false;
+    /* BL808 RM Table 1.2: D0 caches MM DRAM/VRAM, including DMA buffers. */
+    return a >= BL808_MM_WHOLERAM_BASE && a < BL808_MM_WHOLERAM_END;
 }
 void *bflb_get_no_cache_addr(const void *addr)
 {
