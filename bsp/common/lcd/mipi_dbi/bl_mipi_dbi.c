@@ -20,6 +20,12 @@
 #include "bl808_glb.h"
 #include "bflb_clock.h"
 #include "bflb_peri.h"
+#include "hardware/dbi_reg.h"
+
+/* BL808 RM §10.3.6: the FIFO holds eight 32-bit words. */
+#define LCD_DBI_FIFO_WORDS     8u
+/* DMA only needs to write its first FIFO word before we start DBI. */
+#define LCD_DBI_FIFO_PRIME_TIMEOUT_US 1000u
 #endif
 
 #if ((LCD_DBI_WORK_MODE == 4) && (DBI_QSPI_SUPPORT == 0))
@@ -120,14 +126,26 @@ static struct bflb_dma_channel_lli_transfer_s dma_tx_transfers[1];
 static volatile bool dbi_async_flag = false;
 static volatile bool dbi_async_cycle_fill_flag = false;
 
+#if defined(BL808)
+static void dbi_stop_pixel_transfer(void)
+{
+    const uintptr_t config_reg = dbi_hd->reg_base + DBI_CONFIG_OFFSET;
+    bflb_dbi_link_txdma(dbi_hd, false);
+    putreg32(getreg32(config_reg) & ~DBI_CR_DBI_EN, config_reg);
+    bflb_dbi_tcint_mask(dbi_hd, true);
+    bflb_dbi_int_clear(dbi_hd, DBI_INTCLR_TC);
+}
+#endif
+
 static void dbi_tc_callback(int irq, void *arg)
 {
-    /* disable dbi dma */
+#if defined(BL808)
+    dbi_stop_pixel_transfer();
+#else
     bflb_dbi_link_txdma(dbi_hd, false);
-
-    /* clear flag and mask int */
     bflb_dbi_int_clear(dbi_hd, DBI_INTCLR_TC);
     bflb_dbi_tcint_mask(dbi_hd, true);
+#endif
 
     if (dbi_async_flag == false && dbi_async_cycle_fill_flag == false) {
         return;
@@ -137,9 +155,6 @@ static void dbi_tc_callback(int irq, void *arg)
         /* enable dma addr increment */
         bflb_dma_feature_control(dbi_dma_hd, DMA_CMD_SET_SRCADDR_INCREMENT, true);
     }
-
-    /* disable DMA request for dbi */
-    bflb_dbi_link_txdma(dbi_hd, false);
 
     dbi_async_flag = false;
     dbi_async_cycle_fill_flag = false;
@@ -290,50 +305,69 @@ int lcd_dbi_transmit_cmd_para(uint8_t cmd, uint8_t *para, size_t para_num)
 
 int lcd_dbi_transmit_cmd_pixel_sync(uint8_t cmd, uint32_t *pixel, size_t pixel_num)
 {
-    bflb_dbi_send_cmd_pixel(dbi_hd, cmd, pixel_num, (void *)pixel);
-
-    return 0;
+    return bflb_dbi_send_cmd_pixel(dbi_hd, cmd, pixel_num, pixel);
 }
+
+#if defined(BL808)
+bool lcd_dbi_poll_pixel_completion(void)
+{
+    const uintptr_t flags = bflb_irq_save();
+    if (dbi_async_flag && (bflb_dbi_get_intstatus(dbi_hd) & DBI_INTSTS_TC)) {
+        dbi_stop_pixel_transfer();
+        dbi_async_flag = false;
+    }
+    const bool complete = !dbi_async_flag;
+    bflb_irq_restore(flags);
+    return complete;
+}
+
+void lcd_dbi_abort_pixel_transfer(void)
+{
+    const uintptr_t flags = bflb_irq_save();
+    dbi_stop_pixel_transfer();
+    bflb_dma_channel_stop(dbi_dma_hd);
+    bflb_dbi_feature_control(dbi_hd, DBI_CMD_CLEAR_TX_FIFO, 0);
+    dbi_async_flag = false;
+    bflb_irq_restore(flags);
+}
+#endif
 
 int lcd_dbi_transmit_cmd_pixel_async(uint8_t cmd, uint32_t *pixel, size_t pixel_num)
 {
-    uint32_t data_size;
+    const uint32_t data_size = bflb_dbi_feature_control(dbi_hd, DBI_CMD_GET_SIZE_OF_PIXEL_CNT, pixel_num);
+    if (data_size == 0 || data_size > DBI_DBI_DATA_SIZE_MAX || ((uintptr_t)pixel % sizeof(*pixel)) != 0) {
+        return -EINVAL;
+    }
+    dma_tx_transfers[0] = (struct bflb_dma_channel_lli_transfer_s){
+        .src_addr = (uint32_t)(uintptr_t)pixel,
+        .dst_addr = DMA_ADDR_DBI_TDR,
+        .nbytes = data_size,
+    };
+    if (bflb_dma_channel_lli_reload(dbi_dma_hd, dma_tx_llipool, LCD_DBI_DMA_LLI_NUM, dma_tx_transfers, 1) < 0) {
+        return -EIO;
+    }
 
+    bflb_l1c_dcache_clean_range(pixel, data_size);
     dbi_async_flag = true;
 
-    /* get data size */
-    data_size = bflb_dbi_feature_control(dbi_hd, DBI_CMD_GET_SIZE_OF_PIXEL_CNT, pixel_num);
-
-    /* dma transfers cfg */
-    dma_tx_transfers[0].src_addr = (uint32_t)pixel;
-    dma_tx_transfers[0].dst_addr = DMA_ADDR_DBI_TDR;
-    dma_tx_transfers[0].nbytes = data_size;
-    bflb_dma_channel_lli_reload(dbi_dma_hd, dma_tx_llipool, LCD_DBI_DMA_LLI_NUM, dma_tx_transfers, 1);
-
-    /* clean cache */
-    bflb_l1c_dcache_clean_range((void *)pixel, data_size);
-
 #if defined(BL808)
-    /* Configure cmd/pixel-count/pixel mode and clear the TX FIFO. This must
-     * happen before the DMA channel is started (otherwise the FIFO clear
-     * wipes out data the DMA already pushed in), but the actual transaction
-     * trigger (DBI_CR_DBI_EN) must not happen until after the DMA channel
-     * is started and feeding the FIFO -- triggering it too early makes the
-     * shift engine clock out whatever garbage is left in the freshly
-     * cleared FIFO instead of the real pixel data. */
-    bflb_dbi_pixel_transfer_prepare(dbi_hd, cmd, pixel_num);
-
-    /* unmask int */
-    bflb_dbi_tcint_mask(dbi_hd, false);
-
-    /* enabled DMA request for dbi */
+    if (!bflb_dbi_pixel_transfer_prepare(dbi_hd, cmd, pixel_num)) {
+        dbi_async_flag = false;
+        return -EINVAL;
+    }
     bflb_dbi_link_txdma(dbi_hd, true);
-
-    /* enable dma so it starts feeding the DBI TX FIFO */
     bflb_dma_channel_start(dbi_dma_hd);
 
-    /* trigger the transaction last, now that the FIFO is (or is about to
-     * be) populated with valid pixel data */
+    const uint64_t started_us = bflb_mtimer_get_time_us();
+    /* BL808 RM §10.3.6: TX FIFO count reports free words. Start with data
+     * queued so the shifter does not underflow on its first pixel. */
+    while (bflb_dbi_feature_control(dbi_hd, DBI_CMD_GET_TX_FIFO_CNT, 0) >= LCD_DBI_FIFO_WORDS) {
+        if (bflb_mtimer_get_time_us() - started_us >= LCD_DBI_FIFO_PRIME_TIMEOUT_US) {
+            lcd_dbi_abort_pixel_transfer();
+            return -ETIMEDOUT;
+        }
+    }
+    bflb_dbi_tcint_mask(dbi_hd, false);
     bflb_dbi_pixel_transfer_start(dbi_hd);
 #else
     /* unmask int */

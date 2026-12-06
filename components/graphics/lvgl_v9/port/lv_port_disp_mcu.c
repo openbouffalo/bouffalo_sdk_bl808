@@ -14,6 +14,7 @@
  *********************/
 #include "lv_port_disp.h"
 #include <stdbool.h>
+#include <string.h>
 
 #if (LCD_INTERFACE_TYPE == LCD_INTERFACE_DBI)
 #include "bflb_dbi.h"
@@ -22,6 +23,13 @@
 #if defined(CONFIG_FREERTOS)
 #include "FreeRTOS.h"
 #include "semphr.h"
+#endif
+
+#if defined(BL808) && (LCD_INTERFACE_TYPE == LCD_INTERFACE_DBI) && defined(CONFIG_FREERTOS)
+#include "mipi_dbi/bl_mipi_dbi.h"
+#define LCD_DBI_TASK_WAIT           1
+/* Leave margin for a partial-buffer transfer and task scheduling. */
+#define LCD_DBI_TRANSFER_TIMEOUT_MS 100u
 #endif
 
 #define DBG_TAG "LV_DISP"
@@ -101,9 +109,7 @@ lv_display_t *lv_port_disp_init(void)
     lv_display_t *disp = lv_display_create(LCD_W, LCD_H);
     lv_display_set_flush_cb(disp, disp_flush);
 
-    /* 
-     * Two buffers for partial rendering
-     * In flush_cb DMA or similar hardware should be used to update the display in the background.*/
+    /* The second buffer lets LVGL render while DMA owns the first. */
     lv_display_set_buffers(disp, draw_buf_1, draw_buf_2, DRAW_BUFF_SIZE, LV_DISPLAY_RENDER_MODE_PARTIAL);
 
     /* set flush_wait_cb */
@@ -205,10 +211,35 @@ void disp_disable_update(void)
 static void disp_flush(lv_display_t *disp_drv, const lv_area_t *area, uint8_t *px_map)
 {
     if (disp_flush_enabled) {
-        lcd_draw_picture_nonblocking(area->x1, area->y1, area->x2, area->y2, (lcd_color_t *)px_map);
-    } else {
-        lv_display_flush_ready(disp_drv);
+#if defined(CONFIG_FREERTOS)
+        (void)xSemaphoreTake(disp_sem, 0);
+#endif
+#if defined(LCD_LVGL_FLIP_ROWS)
+        const size_t row_bytes = lv_area_get_width(area) * sizeof(lcd_color_t);
+        uint8_t row[LCD_W * sizeof(lcd_color_t)];
+        uint8_t *first = px_map;
+        uint8_t *last = px_map + (lv_area_get_height(area) - 1) * row_bytes;
+
+        /* Reflect the window vertically without reversing pixels within a row. */
+        while (first < last) {
+            memcpy(row, first, row_bytes);
+            memcpy(first, last, row_bytes);
+            memcpy(last, row, row_bytes);
+            first += row_bytes;
+            last -= row_bytes;
+        }
+        const int32_t bottom = lv_display_get_vertical_resolution(disp_drv) - 1;
+        const int result = lcd_draw_picture_nonblocking(area->x1, bottom - area->y2, area->x2, bottom - area->y1,
+                                                        (lcd_color_t *)px_map);
+#else
+        const int result = lcd_draw_picture_nonblocking(area->x1, area->y1, area->x2, area->y2, (lcd_color_t *)px_map);
+#endif
+        if (result == 0) {
+            return;
+        }
+        LOG_W("LCD transfer could not start: %d\r\n", result);
     }
+    lv_display_flush_ready(disp_drv);
 }
 
 #if defined(CONFIG_FREERTOS)
@@ -222,14 +253,37 @@ static void disp_flush_done_cb(void)
 }
 #endif
 
+#if defined(LCD_DBI_TASK_WAIT)
+static void disp_wait_for_dbi(void)
+{
+    static bool transfer_timed_out;
+    const TickType_t started = xTaskGetTickCount();
+    do {
+        /* TC is the end of DBI shifting, not merely the end of DMA writes.
+         * Sleep between checks so a missed DBI IRQ cannot spin the CPU. */
+        if (xSemaphoreTake(disp_sem, 1) == pdTRUE || lcd_dbi_poll_pixel_completion()) {
+            transfer_timed_out = false;
+            return;
+        }
+    } while (xTaskGetTickCount() - started < pdMS_TO_TICKS(LCD_DBI_TRANSFER_TIMEOUT_MS));
+
+    lcd_dbi_abort_pixel_transfer();
+    if (!transfer_timed_out) {
+        transfer_timed_out = true;
+        LOG_W("LCD DBI transfer timed out\r\n");
+    }
+}
+#endif
+
 /* flush_wait_cb */
 static void disp_flush_wait_cb(lv_display_t *disp)
 {
-#if defined(CONFIG_FREERTOS)
+#if defined(LCD_DBI_TASK_WAIT)
+    disp_wait_for_dbi();
+#elif defined(CONFIG_FREERTOS)
     xSemaphoreTake(disp_sem, portMAX_DELAY);
 #else
-    while (lcd_draw_is_busy()) {
-    };
+    while (lcd_draw_is_busy()) {};
 #endif
 
     lv_display_flush_ready(disp);
@@ -241,8 +295,13 @@ static void disp_resolution_cb(lv_event_t *e)
     lv_display_t *disp = (lv_display_t *)lv_event_get_target(e);
     lv_display_rotation_t rotation = lv_display_get_rotation(disp);
 
-    while (lcd_draw_is_busy()) {
-    };
+#if defined(LCD_DBI_TASK_WAIT)
+    if (lcd_draw_is_busy()) {
+        disp_wait_for_dbi();
+    }
+#else
+    while (lcd_draw_is_busy()) {};
+#endif
     lcd_set_dir(rotation, 0);
 }
 

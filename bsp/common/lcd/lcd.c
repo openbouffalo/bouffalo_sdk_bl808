@@ -186,8 +186,12 @@ int lcd_draw_picture_blocking(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2
  */
 int lcd_draw_picture_nonblocking(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2, lcd_color_t *picture)
 {
+#if defined(LCD_DBI_ILI9341)
+    return _LCD_FUNC_DEFINE(draw_picture_nonblocking, x1, y1, x2, y2, picture);
+#else
     _LCD_FUNC_DEFINE(draw_picture_nonblocking, x1, y1, x2, y2, picture);
     return 0;
+#endif
 }
 
 /**

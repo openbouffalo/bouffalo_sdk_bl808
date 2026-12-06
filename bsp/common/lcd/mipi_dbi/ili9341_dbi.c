@@ -151,10 +151,12 @@ int ili9341_dbi_init()
     lcd_dbi_init(&dbi_para);
 
     for (uint16_t i = 0; i < (sizeof(ili9341_dbi_init_cmds) / sizeof(ili9341_dbi_init_cmd_t)); i++) {
-        if (ili9341_dbi_init_cmds[i].cmd == 0xFF && ili9341_dbi_init_cmds[i].data == NULL && ili9341_dbi_init_cmds[i].databytes) {
+        if (ili9341_dbi_init_cmds[i].cmd == 0xFF && ili9341_dbi_init_cmds[i].data == NULL &&
+            ili9341_dbi_init_cmds[i].databytes) {
             bflb_mtimer_delay_ms(ili9341_dbi_init_cmds[i].databytes);
         } else {
-            lcd_dbi_transmit_cmd_para(ili9341_dbi_init_cmds[i].cmd, (void *)(ili9341_dbi_init_cmds[i].data), ili9341_dbi_init_cmds[i].databytes);
+            lcd_dbi_transmit_cmd_para(ili9341_dbi_init_cmds[i].cmd, (void *)(ili9341_dbi_init_cmds[i].data),
+                                      ili9341_dbi_init_cmds[i].databytes);
         }
     }
 
@@ -273,28 +275,30 @@ void ili9341_dbi_draw_area(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2, i
 }
 
 /**
- * @brief ili9341_dbi_draw_picture_dma, Non-blocking! Using DMA acceleration, Not waiting for the draw end
+ * @brief Start a DMA transfer without waiting for the panel write to finish.
  *  After the call, No other operations are allowed until (ili9341_dbi_draw_is_busy()==0)
  *
  * @param x1
  * @param y1
  * @param x2
  * @param y2
- * @param picture
+ * @param picture Pixel buffer, valid until transfer completion.
+ * @return 0 if started, or a negative error code.
  */
 
-void ili9341_dbi_draw_picture_nonblocking(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2, ili9341_dbi_color_t *picture)
+int ili9341_dbi_draw_picture_nonblocking(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2,
+                                          ili9341_dbi_color_t *picture)
 {
     uint32_t pixel_num = (x2 - x1 + 1) * (y2 - y1 + 1);
 
     /* set window */
     ili9341_dbi_set_draw_window(x1, y1, x2, y2);
 
-    lcd_dbi_transmit_cmd_pixel_async(0x2C, (void *)picture, pixel_num);
+    return lcd_dbi_transmit_cmd_pixel_async(0x2C, (void *)picture, pixel_num);
 }
 
 /**
- * @brief ili9341_dbi_draw_picture,Blocking，Using DMA acceleration,Waiting for the draw end
+ * @brief Write pixels synchronously.
  *
  * @param x1
  * @param y1

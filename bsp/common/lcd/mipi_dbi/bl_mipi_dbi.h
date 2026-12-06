@@ -36,6 +36,12 @@ int lcd_dbi_is_busy(void);
 int lcd_dbi_async_callback_enable(bool enable);
 int lcd_dbi_async_callback_register(void (*callback)(void));
 int lcd_dbi_transmit_cmd_pixel_async(uint8_t cmd, uint32_t *pixel, size_t pixel_num);
+#if defined(BL808)
+/* Check completion when an interrupt is delayed; safe from task context. */
+bool lcd_dbi_poll_pixel_completion(void);
+/* Stop an asynchronous transfer before the caller reuses the pixel buffer. */
+void lcd_dbi_abort_pixel_transfer(void);
+#endif
 int lcd_dbi_transmit_cmd_pixel_fill_async(uint8_t cmd, uint32_t pixel_val, size_t pixel_num);
 
 #endif
