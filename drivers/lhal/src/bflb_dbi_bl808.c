@@ -330,14 +330,11 @@ int bflb_dbi_send_cmd_data(struct bflb_device_s *dev, uint8_t cmd, uint8_t data_
         }
         putreg32(regval, reg_base + DBI_CONFIG_OFFSET);
 
-        /* pack the chunk into WDATA, little endian */
+        /* Pack the first parameter into the highest occupied byte lane. */
         if (chunk) {
             wdata = 0;
             for (idx = 0; idx < chunk; idx++) {
-                uint8_t data = *data_buff++;
-                // wdata |= ((uint32_t)data) << (8 * idx);
-                wdata <<= 8;
-                wdata |= data;
+                wdata = (wdata << 8) | *data_buff++;
             }
             putreg32(wdata, reg_base + DBI_WDATA_OFFSET);
         }
@@ -525,16 +522,20 @@ int bflb_dbi_send_cmd_pixel(struct bflb_device_s *dev, uint8_t cmd, uint32_t pix
         return 0;
     }
 
-    /* trigger the transaction */
+    /* Prime the CPU-fed FIFO before triggering the shifter. */
+    uint32_t *words = pixel_buff;
+    uint32_t words_cnt = bflb_dbi_get_words_cnt_form_pixel(dev, pixel_cnt);
+    if (words && words_cnt) {
+        putreg32(*words++, reg_base + DBI_FIFO_WDATA_OFFSET);
+        words_cnt--;
+    }
     bflb_dbi_pixel_transfer_start(dev);
 
-    /* No need to fill in fifo, for DMA mode */
-    if (pixel_buff == NULL) {
+    if (words == NULL) {
         return 0;
     }
 
-    /* fill the data into the fifo, can only be used in non-DMA mode */
-    bflb_dbi_fill_fifo(dev, bflb_dbi_get_words_cnt_form_pixel(dev, pixel_cnt), (uint32_t *)pixel_buff);
+    bflb_dbi_fill_fifo(dev, words_cnt, words);
 
     bflb_dbi_transfer_end_wait(reg_base);
 
