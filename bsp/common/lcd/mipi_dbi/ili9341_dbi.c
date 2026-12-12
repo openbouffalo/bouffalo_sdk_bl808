@@ -67,10 +67,35 @@ lcd_dbi_init_t dbi_para = {
 
 const ili9341_dbi_init_cmd_t ili9341_dbi_init_cmds[] = {
     { 0x01, NULL, 0 },
+#if defined(ILI9341_DBI_ST7789_INIT)
+    /* ST7789 SWRESET/SLPOUT: allow recovery from an already-awake panel. */
+    { 0xFF, NULL, 120 },
+#else
     { 0xFF, NULL, 20 },
+#endif
     { 0x11, NULL, 0 }, /* Exit sleep */
     { 0xFF, NULL, 120 },
 
+#if defined(ILI9341_DBI_ST7789_INIT)
+    /* ST7789 power and 14-byte gamma profile from st7789v_spi_init_cmds.
+     * CASET/RASET, MADCTL and RAMWR share the ILI9341 drawing backend. */
+    { 0xB2, "\x0C\x0C\x00\x33\x33", 5 }, /* Porch control */
+    { 0xB7, "\x35", 1 },                 /* Gate control */
+    { 0xBB, "\x32", 1 },                 /* VCOM setting */
+    { 0xC2, "\x01", 1 },                 /* VDV/VRH command enable */
+    { 0xC3, "\x15", 1 },                 /* VRH setting */
+    { 0xC4, "\x20", 1 },                 /* VDV setting */
+    { 0xC6, "\x0F", 1 },                 /* Normal frame rate */
+    { 0xD0, "\xA4\xA1", 2 },             /* Power control */
+    { 0xE0, "\xD0\x0A\x10\x0C\x0C\x18\x35\x43\x4D\x39\x13\x13\x2D\x34", 14 },
+    { 0xE1, "\xD0\x05\x0B\x06\x05\x02\x35\x43\x4D\x16\x15\x15\x2E\x32", 14 },
+
+#if (ILI9341_DBI_PIXEL_FORMAT == 1)
+    { 0x3A, "\x55", 1 }, /* Interface Pixel Format RGB565 */
+#elif (ILI9341_DBI_PIXEL_FORMAT == 2)
+    { 0x3A, "\x66", 1 }, /* Interface Pixel Format RGB666 */
+#endif
+#else
     { 0xCF, "\x00\xd9\x30", 3 },
     { 0xED, "\x64\x03\x12\x81", 4 },
     { 0xE8, "\x85\x01\x78", 3 },
@@ -100,9 +125,15 @@ const ili9341_dbi_init_cmd_t ili9341_dbi_init_cmds[] = {
     { 0xE0, "\x1F\x1A\x18\x0A\x0F\x06\x45\x87\x32\x0A\x07\x02\x07\x05\x00", 15 }, /* Set Gamma */
     { 0XE1, "\x00\x25\x27\x05\x10\x09\x3A\x78\x4D\x05\x18\x0D\x38\x3A\x1F", 15 }, /* Set Gamma */
     { 0xB7, "\x07", 1 },
+#endif
 
 #if ILI9341_DBI_COLOR_REVERSAL
     { 0x21, NULL, 0 }, /* Color reversal */
+#elif defined(ILI9341_DBI_ST7789_INIT)
+    { 0x20, NULL, 0 }, /* Normal polarity for normally-white panels */
+#endif
+#if defined(ILI9341_DBI_ST7789_INIT)
+    { 0x13, NULL, 0 }, /* Normal display mode (not partial mode) */
 #endif
 
     { 0x29, NULL, 0 }, /* Display On */
@@ -172,8 +203,15 @@ int ili9341_dbi_init()
  */
 int ili9341_dbi_set_dir(uint8_t dir, uint8_t mir_flag)
 {
+#if defined(ILI9341_DBI_ST7789_INIT)
+    /* ST7789 MADCTL: 0/180 degrees keep native axes; 90/270 set MV.
+     * Mirroring changes the horizontal logical axis after the exchange. */
+    uint8_t dir_param[4] = { 0x00, 0x60, 0xC0, 0xA0 };
+    uint8_t mir_param[4] = { 0x40, 0xE0, 0x80, 0x20 };
+#else
     uint8_t dir_param[4] = { 0x00, 0x60, 0xA0, 0xC0 };
     uint8_t mir_param[4] = { 0x40, 0xE0, 0x20, 0x80 };
+#endif
     uint8_t param;
 
     if (dir >= 4) {
@@ -184,10 +222,17 @@ int ili9341_dbi_set_dir(uint8_t dir, uint8_t mir_flag)
     mir_flag = !mir_flag;
 #endif
 
+    uint8_t panel_dir = dir;
+#if defined(ILI9341_DBI_ST7789_INIT) && (ILI9341_DBI_W > ILI9341_DBI_H)
+    /* ST7789 MADCTL.MV exchanges the native 240x320 RAM axes.
+     * The mounted landscape panel needs a 270-degree base rotation. */
+    panel_dir = (dir + 3) % 4;
+#endif
+
     if (mir_flag) {
-        param = mir_param[dir];
+        param = mir_param[panel_dir];
     } else {
-        param = dir_param[dir];
+        param = dir_param[panel_dir];
     }
 
 /* Color RGB order */
@@ -287,7 +332,7 @@ void ili9341_dbi_draw_area(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2, i
  */
 
 int ili9341_dbi_draw_picture_nonblocking(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2,
-                                          ili9341_dbi_color_t *picture)
+                                         ili9341_dbi_color_t *picture)
 {
     uint32_t pixel_num = (x2 - x1 + 1) * (y2 - y1 + 1);
 
