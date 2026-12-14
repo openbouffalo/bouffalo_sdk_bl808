@@ -31,10 +31,9 @@ g_trap_sp:
     .long 0
     .size g_trap_sp, .-g_trap_sp
 
-irq_nested_level:
-.long 0
-
-    .align  2
+    /* Handlers must be loaded executable code, separate from trap-stack BSS. */
+    .section .text.vectors.default_interrupt_handler, "ax", %progbits
+    .align  6
     .global default_interrupt_handler
     .weak   default_interrupt_handler
     .type   default_interrupt_handler, %function
@@ -46,7 +45,7 @@ default_interrupt_handler:
     csrr    t1, mcause
     sw      t1, 40(sp)
     sw      t0, 44(sp)
-    csrs    mstatus, 8
+    /* Keep MIE masked: this wrapper does not support nested IRQ contexts. */
 
     sw      ra, 0(sp)
     sw      t2, 12(sp)
@@ -57,31 +56,19 @@ default_interrupt_handler:
     sw      a4, 32(sp)
     sw      a5, 36(sp)
 
-    andi    t1, t1, 0x3FF
-    csrw    mscratch, t1
-    slli    t1, t1, 2
+    /* Acknowledge before callbacks so their software requests remain pending. */
+    andi    a0, t1, 0x3FF
+    slli    a0, a0, 2
+    li      a2, 0xE0801000
+    add     a2, a2, a0
+    sb      zero, 0(a2)
 
-    la      t2, interrupt_entry
-    jalr    t2
-
-    /* deal N+32 irq */
-    csrr    t1, mscratch
-    add     t1, t1,32
-    slli    t1, t1, 2
-    
     la      t2, interrupt_entry
     jalr    t2
 
     csrc    mstatus, 8
 
     lw      a1, 40(sp)
-    andi    a0, a1, 0x3FF
-    slli    a0, a0, 2
-
-    /* clear pending */
-    li      a2, 0xE0801000
-    add     a2, a2, a0
-    sb      zero, 0(a2)
 
     li      t0, MSTATUS_PRV1
     csrs    mstatus, t0
@@ -101,13 +88,16 @@ default_interrupt_handler:
 
     addi    sp, sp, 48
     mret
+    .size   default_interrupt_handler, . - default_interrupt_handler
 
 /******************************************************************************
  * Functions:
  *     void trap(void);
  * default exception handler
  ******************************************************************************/
-    .align  2
+    /* CLIC mtvec trap bases require 64-byte alignment. */
+    .section .text.vectors.default_trap_handler, "ax", %progbits
+    .align  6
     .global default_trap_handler
     .type   default_trap_handler, %function
 default_trap_handler:

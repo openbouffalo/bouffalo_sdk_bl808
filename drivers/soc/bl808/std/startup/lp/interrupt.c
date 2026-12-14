@@ -21,6 +21,8 @@
  *
  */
 #include "bflb_core.h"
+#include "bl808.h"
+#include "glb_reg.h"
 #include <csi_core.h>
 #include "irq_ctx.h"
 
@@ -158,49 +160,71 @@ void exception_entry(uintptr_t *regs)
     printf("tp = 0x%08x  ", regs[REG_TP]); printf("\n\r");
 
     printf("t0 = 0x%08x  ", regs[REG_T0]); printf("t1 = 0x%08x  ", regs[REG_T1]); printf("t2 = 0x%08x  ", regs[REG_T2]);
-    printf("t3 = 0x%08x  ", regs[REG_T3]); printf("\n\r");
-    printf("t4 = 0x%08x  ", regs[REG_T4]); printf("t5 = 0x%08x  ", regs[REG_T5]); printf("t6 = 0x%08x  ", regs[REG_T6]);
     printf("\n\r");
 
     printf("a0 = 0x%08x  ", regs[REG_A0]); printf("a1 = 0x%08x  ", regs[REG_A1]); printf("a2 = 0x%08x  ", regs[REG_A2]);
     printf("a3 = 0x%08x  ", regs[REG_A3]); printf("\n\r");
-    printf("a4 = 0x%08x  ", regs[REG_A4]); printf("a5 = 0x%08x  ", regs[REG_A5]); printf("a6 = 0x%08x  ", regs[REG_A6]);
-    printf("a7 = 0x%08x  ", regs[REG_A7]); printf("\n\r");
+    printf("a4 = 0x%08x  ", regs[REG_A4]); printf("a5 = 0x%08x  ", regs[REG_A5]); printf("\n\r");
 
-    printf("s0 = 0x%08x  ", regs[REG_S0]); printf("s1 = 0x%08x  ", regs[REG_S1]); printf("s2 = 0x%08x  ", regs[REG_S2]);
-    printf("s3 = 0x%08x  ", regs[REG_S3]); printf("\n\r");
-    printf("s4 = 0x%08x  ", regs[REG_S4]); printf("s5 = 0x%08x  ", regs[REG_S5]); printf("s6 = 0x%08x  ", regs[REG_S6]);
-    printf("s7 = 0x%08x  ", regs[REG_S7]); printf("\n\r");
-    printf("s8 = 0x%08x  ", regs[REG_S8]); printf("s9 = 0x%08x  ", regs[REG_S9]); printf("s10 = 0x%08x ", regs[REG_S10]);
-    printf("s11 = 0x%08x  ", regs[REG_S11]); printf("\n\r");
+    /* RV32E has only x0-x15; the trap frame saves s0/s1 and a0-a5. */
+    printf("s0 = 0x%08x  ", regs[REG_S0]); printf("s1 = 0x%08x  ", regs[REG_S1]); printf("\n\r");
 #endif
     // clang-format on
     if ((cause == 8) || (cause == 11)) {
-        epc += 4;
-        WRITE_CSR(CSR_MEPC, epc);
+        /* The assembly return restores mepc from this saved frame. ECALL is 32-bit. */
+        regs[REG_EPC] = epc + 4;
     } else {
         while (1) {
         }
     }
 }
 
-void interrupt_entry(void)
+extern volatile uint32_t g_bl808_lp_software_pending[2];
+
+static void bl808_lp_dispatch_irq(uint32_t irq_num)
 {
-    irq_callback handler;
-    void *arg;
-    volatile uint32_t mcause = 0UL;
-    uint32_t irq_num;
-
-    mcause = READ_CSR(CSR_MCAUSE);
-    irq_num = mcause & 0x3FF;
-
     if (irq_num < CONFIG_IRQ_NUM) {
-        handler = g_irqvector[irq_num].handler;
-        arg = g_irqvector[irq_num].arg;
+        irq_callback handler = g_irqvector[irq_num].handler;
+        void *arg = g_irqvector[irq_num].arg;
+
         if (handler) {
             handler(irq_num, arg);
-        } else {
         }
-    } else {
+    }
+}
+
+void interrupt_entry(void)
+{
+    uint32_t clic_irq = READ_CSR(CSR_MCAUSE) & 0x3FF;
+
+    if (clic_irq < IRQ_NUM_BASE) {
+        /* Core-local IRQs, including software pending, do not use GLB gates. */
+        bl808_lp_dispatch_irq(clic_irq);
+        return;
+    }
+    if (clic_irq >= CPU_LP_MAX_IRQ_NUM) {
+        return;
+    }
+
+    /* RM v1.3 section 1.2.3: 32 LP external inputs. SDK N/N+32 source
+     * pairing is demultiplexed through the two GLB E902 status banks. */
+    uintptr_t flags = bflb_irq_save();
+    uint32_t source_mask = 1UL << (clic_irq - IRQ_NUM_BASE);
+    uint32_t pending0 = (getreg32(GLB_BASE + GLB_CORE_CFG24_OFFSET) | g_bl808_lp_software_pending[0]) &
+                        getreg32(GLB_BASE + GLB_CORE_CFG22_OFFSET) & source_mask;
+    uint32_t pending1 = (getreg32(GLB_BASE + GLB_CORE_CFG25_OFFSET) | g_bl808_lp_software_pending[1]) &
+                        getreg32(GLB_BASE + GLB_CORE_CFG23_OFFSET) & source_mask;
+
+    /* Consume both snapshots before callbacks can request another interrupt.
+     * Requests for disabled sources remain queued until enabled. */
+    g_bl808_lp_software_pending[0] &= ~pending0;
+    g_bl808_lp_software_pending[1] &= ~pending1;
+    bflb_irq_restore(flags);
+
+    if (pending0) {
+        bl808_lp_dispatch_irq(clic_irq);
+    }
+    if (pending1) {
+        bl808_lp_dispatch_irq(clic_irq + (CPU_LP_MAX_IRQ_NUM - IRQ_NUM_BASE));
     }
 }
