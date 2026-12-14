@@ -68,9 +68,23 @@ int MMC_disk_initialize()
     return 0;
 }
 
+static inline bool mmc_can_read_directly(const void *buff)
+{
+#if defined(BL808) && defined(CPU_M0)
+    /* BL808 M0 bflb_check_cache_addr() excludes the 64 MiB UHS PSRAM
+     * window. SDH invalidation therefore leaves stale CPU lines even
+     * for ADMA-aligned destinations. Stage these reads in SRAM. */
+    const uintptr_t psram_size_bytes = 64u * 1024u * 1024u;
+    if ((uintptr_t)buff - BFLB_PSRAM_BASE < psram_size_bytes) {
+        return false;
+    }
+#endif
+    return mmc_buf_is_aligned(buff);
+}
+
 int MMC_disk_read(BYTE *buff, LBA_t sector, UINT count)
 {
-    if (mmc_buf_is_aligned(buff)) {
+    if (mmc_can_read_directly(buff)) {
         if (sdh_sd_read_blocks(&sd_card, (void *)buff, sector, count) < 0) {
             return -1;
         }
