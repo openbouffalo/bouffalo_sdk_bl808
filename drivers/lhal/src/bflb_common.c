@@ -310,20 +310,29 @@ void *bflb_get_no_cache_addr(const void *addr)
     return (void *)addr;
 }
 #elif (defined(BL808) || defined(BL606P)) && defined(CPU_M0)
+#define M0_CACHED_OCRAM_BASE 0x62020000UL
+
 bool bflb_check_cache_addr(const void *addr)
 {
-    uintptr_t a = (uintptr_t)addr;
+    const uintptr_t a = (uintptr_t)addr;
 
-    if ((a & 0xFFFF0000UL) >= 0x62020000UL) {
+#if defined(BL808)
+    /* The M0 caches the 64 MiB UHS PSRAM window. DMA buffers here need
+     * the same range clean/invalidate operations as cached OCRAM. */
+    const uintptr_t psram_size_bytes = 64u * 1024u * 1024u;
+    if (a >= BFLB_PSRAM_BASE && a < BFLB_PSRAM_BASE + psram_size_bytes) {
         return true;
     }
-    return false;
+#endif
+    return a >= M0_CACHED_OCRAM_BASE;
 }
 void *bflb_get_no_cache_addr(const void *addr)
 {
     uintptr_t a = (uintptr_t)addr;
 
-    if (!bflb_check_cache_addr(addr)) {
+    /* PSRAM has no OCRAM-style alias. Keep its address and use explicit
+     * cache maintenance when handing a buffer to or from DMA. */
+    if (a < M0_CACHED_OCRAM_BASE) {
         return (void *)addr;
     }
 
