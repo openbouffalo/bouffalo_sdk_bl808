@@ -25,6 +25,25 @@ const char *usbd_dfu_state_string[] = {
     "DFU_ERROR"
 };
 
+static int dfu_upload(uint8_t *data, uint16_t requested, uint32_t *len)
+{
+    uint16_t actual = 0;
+    if (usbd_dfu_read(g_usbd_dfu.alt_setting, data, requested, &actual) < 0 || actual > requested) {
+        g_usbd_dfu.dfu_state = DFU_STATE_DFU_ERROR;
+        return -1;
+    }
+
+    /* DFU 1.1, UPLOAD: a short response ends the upload, even on block zero. */
+    *len = actual;
+    if (actual < requested) {
+        usbd_dfu_end_load();
+        g_usbd_dfu.dfu_state = DFU_STATE_DFU_IDLE;
+    } else {
+        g_usbd_dfu.dfu_state = DFU_STATE_DFU_UPLOAD_IDLE;
+    }
+    return 0;
+}
+
 static int dfu_class_interface_request_handler(uint8_t busid, struct usb_setup_packet *setup, uint8_t **data, uint32_t *len)
 {
     USB_LOG_DBG("DFU Class request: "
@@ -32,6 +51,24 @@ static int dfu_class_interface_request_handler(uint8_t busid, struct usb_setup_p
                 setup->bRequest);
 
     USB_LOG_DBG("dfu state:%s\r\n", usbd_dfu_state_string[g_usbd_dfu.dfu_state]);
+
+    /* IN requests are bounded by the core only after the class fills EP0. */
+    if (setup->bRequest == DFU_REQUEST_UPLOAD && setup->wLength > CONFIG_USBDEV_REQUEST_BUFFER_LEN) {
+        return -1;
+    }
+
+    /* dfu-util -R sends DETACH in DFU mode. The core matched the low byte
+     * of wIndex to this interface; DFU 1.1 section 6.1 requires no payload. */
+    if (setup->bRequest == DFU_REQUEST_DETACH && g_usbd_dfu.dfu_state != DFU_STATE_APP_IDLE) {
+        if (setup->bmRequestType != (USB_REQUEST_DIR_OUT | USB_REQUEST_CLASS | USB_REQUEST_RECIPIENT_INTERFACE) ||
+            setup->wIndex > UINT8_MAX || setup->wLength != 0 ||
+            (g_usbd_dfu.dfu_state != DFU_STATE_DFU_IDLE && g_usbd_dfu.dfu_state != DFU_STATE_DFU_MANIFEST_WAIT_RESET)) {
+            USB_LOG_WRN("Rejected DFU detach in state %u\r\n", g_usbd_dfu.dfu_state);
+            return -1;
+        }
+        *len = 0;
+        return usbd_dfu_detach();
+    }
 
     switch (g_usbd_dfu.dfu_state) {
         case DFU_STATE_APP_IDLE:
@@ -96,16 +133,7 @@ static int dfu_class_interface_request_handler(uint8_t busid, struct usb_setup_p
                     break;
                 case DFU_REQUEST_UPLOAD:
                     usbd_dfu_begin_load();
-
-                    uint16_t actual_length;
-                    if (usbd_dfu_read(g_usbd_dfu.alt_setting, *data, setup->wLength, &actual_length) < 0) {
-                        g_usbd_dfu.dfu_state = DFU_STATE_DFU_ERROR;
-                        return -1;
-                    } else {
-                        g_usbd_dfu.dfu_state = DFU_STATE_DFU_UPLOAD_IDLE;
-                    }
-                    *len = actual_length;
-                    break;
+                    return dfu_upload(*data, setup->wLength, len);
                 case DFU_REQUEST_ABORT:
                     g_usbd_dfu.dfu_state = DFU_STATE_DFU_IDLE;
                     break;
@@ -212,20 +240,8 @@ static int dfu_class_interface_request_handler(uint8_t busid, struct usb_setup_p
             break;
         case DFU_STATE_DFU_UPLOAD_IDLE:
             switch (setup->bRequest) {
-                case DFU_REQUEST_UPLOAD: {
-                    uint16_t actual_length;
-                    if (usbd_dfu_read(g_usbd_dfu.alt_setting, *data, setup->wLength, &actual_length) < 0) {
-                        g_usbd_dfu.dfu_state = DFU_STATE_DFU_ERROR;
-                        return -1;
-                    } else {
-                        if (actual_length < setup->wLength) {
-                            usbd_dfu_end_load();
-                            g_usbd_dfu.dfu_state = DFU_STATE_DFU_IDLE;
-                        } else {
-                            g_usbd_dfu.dfu_state = DFU_STATE_DFU_UPLOAD_IDLE;
-                        }
-                    }
-                } break;
+                case DFU_REQUEST_UPLOAD:
+                    return dfu_upload(*data, setup->wLength, len);
                 case DFU_REQUEST_ABORT:
                     g_usbd_dfu.dfu_state = DFU_STATE_DFU_IDLE;
                     break;
@@ -353,6 +369,11 @@ __WEAK void usbd_dfu_begin_load(void)
 
 __WEAK void usbd_dfu_end_load(void)
 {
+}
+
+__WEAK int usbd_dfu_detach(void)
+{
+    return -1;
 }
 
 __WEAK void usbd_dfu_reset(void)

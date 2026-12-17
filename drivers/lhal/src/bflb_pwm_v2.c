@@ -5,7 +5,7 @@
 #define PWM_IO_SEL_ADDR 0x200001D0
 #define PWM_IO_SEL_VAL  (1 << 0)
 
-void bflb_pwm_v2_init(struct bflb_device_s *dev, const struct bflb_pwm_v2_config_s *config)
+int bflb_pwm_v2_init(struct bflb_device_s *dev, const struct bflb_pwm_v2_config_s *config)
 {
     LHAL_PARAM_ASSERT(dev);
     LHAL_PARAM_ASSERT(IS_PWM_CLK_SOURCE(config->clk_source));
@@ -29,11 +29,11 @@ void bflb_pwm_v2_init(struct bflb_device_s *dev, const struct bflb_pwm_v2_config
         regval = getreg32(reg_base + PWM_MC0_CONFIG0_OFFSET);
         regval &= PWM_STS_STOP;
         if ((bflb_mtimer_get_time_ms() - start_time) > 100) {
-            return;
+            return -ETIMEDOUT;
         }
     } while (regval == 0);
 
-    /* config clock source and dividor */
+    /* config clock source and divider */
     regval = getreg32(reg_base + PWM_MC0_CONFIG0_OFFSET);
     regval &= ~PWM_REG_CLK_SEL_MASK;
     if (config->clk_source == BFLB_SYSTEM_XCLK) {
@@ -63,6 +63,11 @@ void bflb_pwm_v2_init(struct bflb_device_s *dev, const struct bflb_pwm_v2_config
     regval |= (uint32_t)config->period << PWM_PERIOD_SHIFT;
     putreg32(regval, reg_base + PWM_MC0_PERIOD_OFFSET);
 #endif
+    if (!(getreg32(dev->reg_base + PWM_MC0_CONFIG0_OFFSET) & PWM_STS_STOP)) {
+        return -ETIMEDOUT;
+    }
+    uint32_t period = getreg32(dev->reg_base + PWM_MC0_PERIOD_OFFSET);
+    return ((period & PWM_PERIOD_MASK) >> PWM_PERIOD_SHIFT) == config->period ? 0 : -EIO;
 }
 
 void bflb_pwm_v2_deinit(struct bflb_device_s *dev)
@@ -136,10 +141,11 @@ void bflb_pwm_v2_set_period(struct bflb_device_s *dev, uint16_t period)
 #endif
 }
 
-void bflb_pwm_v2_start(struct bflb_device_s *dev)
+int bflb_pwm_v2_start(struct bflb_device_s *dev)
 {
 #ifdef romapi_bflb_pwm_v2_start
     romapi_bflb_pwm_v2_start(dev);
+    return (getreg32(dev->reg_base + PWM_MC0_CONFIG0_OFFSET) & PWM_STS_STOP) ? -ETIMEDOUT : 0;
 #else
     uint32_t reg_base;
     uint32_t regval;
@@ -155,9 +161,10 @@ void bflb_pwm_v2_start(struct bflb_device_s *dev)
         regval = getreg32(reg_base + PWM_MC0_CONFIG0_OFFSET);
         regval &= PWM_STS_STOP;
         if ((bflb_mtimer_get_time_ms() - start_time) > 100) {
-            return;
+            return -ETIMEDOUT;
         }
     } while (regval != 0);
+    return 0;
 #endif
 }
 

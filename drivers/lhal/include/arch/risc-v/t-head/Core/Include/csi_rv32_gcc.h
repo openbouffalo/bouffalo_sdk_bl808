@@ -1214,7 +1214,7 @@ __ALWAYS_STATIC_INLINE void __COMPILE_BARRIER(void)
  */
 __ALWAYS_STATIC_INLINE void __WFI(void)
 {
-    __ASM volatile("wfi");
+    __ASM volatile("wfi" ::: "memory");
 }
 
 /**
@@ -1265,10 +1265,8 @@ __ALWAYS_STATIC_INLINE void __ISB(void)
  */
 __ALWAYS_STATIC_INLINE void __DSB(void)
 {
-    //__ASM volatile("fence");
-    __asm__ volatile (
-        ".word 0x0ff0000f\n"
-    );
+    /* fence iorw, iorw must also order memory operations in the compiler. */
+    __ASM volatile(".word 0x0ff0000f" ::: "memory");
 }
 
 /**

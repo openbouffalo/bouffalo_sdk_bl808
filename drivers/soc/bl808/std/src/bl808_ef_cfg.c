@@ -35,6 +35,8 @@
   */
 #include "bflb_efuse.h"
 #include "bl808_ef_cfg.h"
+#include "bl808_ef_ctrl.h"
+#include <string.h>
 #include "hardware/ef_data_0_reg.h"
 #include "hardware/ef_data_1_reg.h"
 
@@ -374,6 +376,25 @@ int bflb_efuse_read_mac_address_opt(uint8_t slot, uint8_t mac[6], uint8_t reload
     } else {
         return -1;
     }
+}
+
+/* The BL808 controller calls this legacy entry point during RF startup.
+ * Cache the validated factory slot in network order to avoid an eFuse reload. */
+__WEAK BL_Err_Type EF_Ctrl_Read_MAC_Address(uint8_t mac[6])
+{
+    static uint8_t factory_mac[6];
+    static bool valid;
+    if (!valid) {
+        const uint8_t blank[6] = { 0 };
+        const uint8_t erased[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+        if (bflb_efuse_read_mac_address_opt(0, factory_mac, 1) != 0 || !memcmp(factory_mac, blank, sizeof(blank)) ||
+            !memcmp(factory_mac, erased, sizeof(erased))) {
+            return ERROR;
+        }
+        valid = true;
+    }
+    memcpy(mac, factory_mac, sizeof(factory_mac));
+    return SUCCESS;
 }
 
 float bflb_efuse_get_adc_trim(void)

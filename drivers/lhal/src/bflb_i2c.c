@@ -329,7 +329,6 @@ __UNUSED static int bflb_i2c_write_bytes(struct bflb_device_s *dev, uint8_t *dat
             return -ETIMEDOUT;
         }
     }
-    bflb_i2c_disable(dev);
 
     return 0;
 }
@@ -379,7 +378,6 @@ __UNUSED static int bflb_i2c_read_bytes(struct bflb_device_s *dev, uint8_t *data
             return -ETIMEDOUT;
         }
     }
-    bflb_i2c_disable(dev);
 
     return 0;
 }
@@ -483,8 +481,20 @@ int bflb_i2c_transfer(struct bflb_device_s *dev, struct bflb_i2c_msg_s *msgs, in
     bool is_addr_10bit = false;
     int ret = 0;
 
-    if (count > 2) {
+    if (!dev || !msgs || count < 1 || count > 2) {
         return -EINVAL;
+    }
+    /* Packet and subaddress lengths are encoded as byte count minus one.
+     * A NOSTOP subaddress must be followed by a data message. */
+    for (int i = 0; i < count; i++) {
+        if (!msgs[i].length || (!msgs[i].buffer && !(msgs[i].flags & I2C_M_DMA))) {
+            return -EINVAL;
+        }
+        if ((msgs[i].flags & I2C_M_NOSTOP) &&
+            (i + 1 == count || !msgs[i].buffer ||
+             msgs[i].length > (I2C_CR_I2C_SUB_ADDR_BC_MASK >> I2C_CR_I2C_SUB_ADDR_BC_SHIFT) + 1U)) {
+            return -EINVAL;
+        }
     }
 
     bflb_i2c_disable(dev);
@@ -513,26 +523,18 @@ int bflb_i2c_transfer(struct bflb_device_s *dev, struct bflb_i2c_msg_s *msgs, in
             return -EINVAL;
         }
         bflb_i2c_set_datalen(dev, msgs[i].length);
-        if (msgs[i].flags & I2C_M_READ) {
-            bflb_i2c_set_dir(dev, 1);
-            if ((msgs[i].flags & I2C_M_DMA) == 0) {
-                ret = bflb_i2c_read_bytes(dev, msgs[i].buffer, msgs[i].length);
-                if (ret < 0) {
-                    return ret;
-                }
-            } else {
-                bflb_i2c_enable(dev);
-            }
-        } else {
-            bflb_i2c_set_dir(dev, 0);
-            if ((msgs[i].flags & I2C_M_DMA) == 0) {
-                ret = bflb_i2c_write_bytes(dev, msgs[i].buffer, msgs[i].length);
-                if (ret < 0) {
-                    return ret;
-                }
-            } else {
-                bflb_i2c_enable(dev);
-            }
+        bool read = (msgs[i].flags & I2C_M_READ) != 0;
+        bflb_i2c_set_dir(dev, read);
+        if (msgs[i].flags & I2C_M_DMA) {
+            bflb_i2c_enable(dev);
+            continue;
+        }
+        ret = read ? bflb_i2c_read_bytes(dev, msgs[i].buffer, msgs[i].length) :
+                     bflb_i2c_write_bytes(dev, msgs[i].buffer, msgs[i].length);
+        /* Flush the FIFOs and clear NACK even when polling times out. */
+        bflb_i2c_disable(dev);
+        if (ret < 0) {
+            return ret;
         }
     }
 

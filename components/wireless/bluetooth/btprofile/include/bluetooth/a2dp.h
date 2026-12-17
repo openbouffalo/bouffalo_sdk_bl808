@@ -166,7 +166,7 @@ void a2dp_cb_register(struct a2dp_callback *cb);
  */
 struct bt_a2dp *bt_a2dp_connect(struct bt_conn *conn);
 
-#if BR_EDR_PTS_TEST
+#if defined(BR_EDR_PTS_TEST) && BR_EDR_PTS_TEST
 int bt_a2dp_disconnect(struct bt_conn *conn);
 int bt_a2dp_sink_open_stream(struct bt_conn *conn);
 int bt_a2dp_start_discovery(struct bt_conn *conn);
@@ -211,6 +211,15 @@ int bt_start_discovery(struct bt_conn *conn);
 int bt_stream_resume(struct bt_conn *conn);
 int bt_stream_suspend(struct bt_conn *conn);
 int bt_a2dp_send_media(const void *buf, uint32_t size);
+
+#ifdef CONFIG_BT_A2DP_SOURCE
+/* Optional nonblocking notification after an AVDTP transport status change. */
+void bt_a2dp_transport_changed(uint8_t status);
+#ifdef CONFIG_BT_AVRCP
+/* Override to report an AVRCP PLAY_STATUS_* value independent of transport. */
+uint8_t bt_avrcp_get_playback_status(void);
+#endif
+#endif
 
 #ifdef __cplusplus
 }

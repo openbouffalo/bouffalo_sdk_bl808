@@ -18,6 +18,9 @@ uint8_t usbd_dfu_get_state(void);
 
 void usbd_dfu_begin_load(void);
 void usbd_dfu_end_load(void);
+/* Optional DFU-mode DETACH hook. Return 0 to accept and defer reboot until
+ * after the status stage, or a negative value to stall (default). */
+int usbd_dfu_detach(void);
 void usbd_dfu_reset(void);
 int usbd_dfu_write(uint16_t value, const uint8_t *data, uint16_t length);
 int usbd_dfu_read(uint16_t value, const uint8_t *data, uint16_t length, uint16_t *actual_length);

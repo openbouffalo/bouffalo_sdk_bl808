@@ -1,4 +1,5 @@
 #include "bl808_clock.h"
+#include "bl808_glb.h"
 #include "bl808_pds.h"
 #include "tzc_sec_reg.h"
 #include "rv_hart.h"
@@ -56,6 +57,14 @@ static void pmp_init(void)
 void SystemInit(void)
 {
     uint32_t i = 0;
+
+#ifdef CONFIG_BLUETOOTH
+    /* Request the shared PHY gate before cache and memory setup, as in
+     * Zephyr's BL808 soc.c. Initialized globals are not available yet. */
+    const uint32_t phy_clock_enable = 1U << 7;
+    BL_WR_REG(GLB_BASE, GLB_CGEN_CFG0, BL_RD_REG(GLB_BASE, GLB_CGEN_CFG0) | phy_clock_enable);
+    __DSB();
+#endif
 
     /* CPU Prefetching barrier */
     Tzc_Sec_PSRAMA_Access_Set_Not_Lock(0, 0x0, 64 * 1024 * 1024, 0);

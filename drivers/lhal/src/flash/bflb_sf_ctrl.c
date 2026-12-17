@@ -2098,7 +2098,10 @@ uint32_t ATTR_TCM_SECTION bflb_sf_ctrl_get_flash_image_offset(uint8_t group, uin
 
     reg_base = BFLB_SF_CTRL_BASE;
 
-#ifdef BFLB_SF_CTRL_SBUS2_ENABLE
+#if defined(BL808) || defined(BL606P)
+    /* Both CPU groups have bank 0 offsets even without SBUS2. */
+    regval = getreg32(reg_base + (group ? SF_CTRL_SF_ID1_OFFSET_OFFSET : SF_CTRL_SF_ID0_OFFSET_OFFSET));
+#elif defined(BFLB_SF_CTRL_SBUS2_ENABLE)
     if (group) {
         if (bank == SF_CTRL_FLASH_BANK0) {
             regval = getreg32(reg_base + SF_CTRL_SF_ID1_OFFSET_OFFSET);

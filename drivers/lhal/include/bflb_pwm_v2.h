@@ -231,9 +231,10 @@ extern "C" {
  * @brief Initialize pwm.
  *
  * @param [in] dev device handle
- * @param [in] config pointer to save pwm config
+ * @param [in] config PWM configuration
+ * @return 0 on success, -ETIMEDOUT if PWM failed to stop, -EIO on period mismatch.
  */
-void bflb_pwm_v2_init(struct bflb_device_s *dev, const struct bflb_pwm_v2_config_s *config);
+int bflb_pwm_v2_init(struct bflb_device_s *dev, const struct bflb_pwm_v2_config_s *config);
 
 /**
  * @brief Deinitialize pwm.
@@ -246,8 +247,9 @@ void bflb_pwm_v2_deinit(struct bflb_device_s *dev);
  * @brief Start pwm output.
  *
  * @param [in] dev device handle
+ * @return 0 on success or -ETIMEDOUT if PWM failed to start.
  */
-void bflb_pwm_v2_start(struct bflb_device_s *dev);
+int bflb_pwm_v2_start(struct bflb_device_s *dev);
 
 /**
  * @brief Stop pwm output.

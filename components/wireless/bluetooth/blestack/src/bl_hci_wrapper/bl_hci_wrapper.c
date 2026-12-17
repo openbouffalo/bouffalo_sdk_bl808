@@ -50,6 +50,35 @@ __attribute__((weak)) void bl_hci_report_rx_loss(void)
 {
 }
 
+__attribute__((weak)) void bl_hci_command_complete(uint16_t opcode, const uint8_t *data, uint8_t bytes)
+{
+    (void)opcode;
+    (void)data;
+    (void)bytes;
+}
+
+#ifdef CONFIG_BT_A2DP_SOURCE
+static uint32_t sbc_packets;
+
+uint32_t bl_hci_get_sbc_packets(void)
+{
+    return __atomic_load_n(&sbc_packets, __ATOMIC_RELAXED);
+}
+
+/* libbtprofile.a sends RTP v2 payload type 96, a one-byte A2DP SBC media
+ * header and the SBC syncword. Only count the first ACL fragment. */
+static bool is_sbc_packet(const bl_hci_acl_data_tx *acl)
+{
+    const unsigned int l2cap_header_bytes = 4;
+    const unsigned int rtp_header_bytes = 12;
+    if (!acl->buffer || (acl->pb_bc_flag & 3U) == BT_ACL_CONT || acl->len < l2cap_header_bytes + rtp_header_bytes + 2U) {
+        return false;
+    }
+    const uint8_t *rtp = acl->buffer + l2cap_header_bytes;
+    return rtp[0] == 0x80 && rtp[1] == 96 && rtp[rtp_header_bytes + 1] == 0x9c;
+}
+#endif
+
 int bl_onchiphci_send_2_controller(struct net_buf *buf)
 {
     uint16_t opcode;
@@ -125,7 +154,17 @@ int bl_onchiphci_send_2_controller(struct net_buf *buf)
             return -EINVAL;
     }
 
-    return bt_onchiphci_send(pkt_type, dest_id, &pkt);
+#ifdef CONFIG_BT_A2DP_SOURCE
+    /* Inspect the payload before handing ownership to the controller. */
+    bool media = pkt_type == BT_HCI_ACL_DATA && is_sbc_packet(&pkt.p.acl_data);
+#endif
+    int result = bt_onchiphci_send(pkt_type, dest_id, &pkt);
+#ifdef CONFIG_BT_A2DP_SOURCE
+    if (!result && media) {
+        __atomic_fetch_add(&sbc_packets, 1U, __ATOMIC_RELAXED);
+    }
+#endif
+    return result;
 }
 
 static void drop_rx(struct net_buf *buf, bool discardable)
@@ -181,6 +220,17 @@ static void receive_acl(uint8_t *param)
 {
     /* This consumes the EM descriptor and needs the header preceding param.
      * Always call once on the original message, even when the pool is full. */
+#if defined(BL808) && defined(CONFIG_BT_BREDR)
+    /* Pine64 hci_build_acl_data copies the descriptor length before returning
+     * it. Consume invalid descriptors with a zero payload to free EM safely. */
+    uint8_t *length = param + offsetof(struct bt_hci_acl_hdr, len);
+    if (sys_get_le16(length) > MAX_ACL_PAYLOAD_BYTES) {
+        sys_put_le16(0, length);
+        bt_onchiphci_handle_rx_acl(param, acl_packet);
+        bl_hci_report_rx_loss();
+        return;
+    }
+#endif
     uint16_t len = bt_onchiphci_handle_rx_acl(param, acl_packet);
     if (len < BT_HCI_ACL_HDR_SIZE || len > sizeof(acl_packet) || len > CONFIG_BT_RX_BUF_LEN ||
         sys_get_le16(acl_packet + offsetof(struct bt_hci_acl_hdr, len)) != len - BT_HCI_ACL_HDR_SIZE) {
@@ -226,6 +276,7 @@ static void receive_command_event(uint8_t type, uint16_t opcode, uint8_t *param,
     net_buf_add_u8(buf, 1); /* One HCI command credit. */
     net_buf_add_le16(buf, opcode);
     if (complete) {
+        bl_hci_command_complete(opcode, param, len);
         net_buf_add_mem(buf, param, len);
     }
     bt_recv_prio(buf);
@@ -310,6 +361,12 @@ static void bl_onchiphci_rx_packet_handler(uint8_t pkt_type, uint16_t src_id, ui
 {
     uint8_t code;
     bool discardable = false;
+#if defined(BL808) && defined(CONFIG_BT_BREDR)
+    /* The Pine64 controller's debug event uses the host's synchronous-data slot. */
+    if (pkt_type > BT_HCI_EVT) {
+        return;
+    }
+#endif
     if (!param && pkt_type != BT_HCI_CMD_CMP_EVT && pkt_type != BT_HCI_CMD_STAT_EVT &&
         (param_len || pkt_type != BT_HCI_EVT)) {
         bl_hci_report_rx_loss();

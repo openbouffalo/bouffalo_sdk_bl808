@@ -81,7 +81,7 @@ struct bt_avdtp_stream {
 	struct k_delayed_work delay_work; /* Start timer */
 	void *caps;
 	struct bt_avdtp_stream *next;
-	#if BR_EDR_PTS_TEST
+	#if defined(BR_EDR_PTS_TEST) && BR_EDR_PTS_TEST
 	atomic_t    flags[1]; /* For internal use only */
 	#endif
 };

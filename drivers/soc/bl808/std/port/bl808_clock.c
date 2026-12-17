@@ -10,7 +10,8 @@ uint32_t bflb_clk_get_system_clock(uint8_t type)
 uint32_t bflb_clk_get_peripheral_clock(uint8_t type, uint8_t idx)
 {
     if (type == BFLB_DEVICE_TYPE_UART) {
-        return Clock_Peripheral_Clock_Get(BL_PERIPHERAL_CLOCK_UART0);
+        /* UART3 uses the MM clock; UART0-2 share the MCU clock. */
+        return Clock_Peripheral_Clock_Get(idx == 3 ? BL_PERIPHERAL_CLOCK_UART3 : BL_PERIPHERAL_CLOCK_UART0);
     } else if (type == BFLB_DEVICE_TYPE_SPI) {
         return Clock_Peripheral_Clock_Get(BL_PERIPHERAL_CLOCK_SPI0);
     } else if (type == BFLB_DEVICE_TYPE_I2C) {
