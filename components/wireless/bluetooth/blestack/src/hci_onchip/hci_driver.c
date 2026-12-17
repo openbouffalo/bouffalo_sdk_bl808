@@ -427,7 +427,10 @@ static int hci_driver_send(struct net_buf *buf)
 	#else
 	err = bl_onchiphci_send_2_controller(buf);
 	#endif
-	net_buf_unref(buf);
+	/* On error the host retains the TX reference for rollback. */
+	if (!err) {
+		net_buf_unref(buf);
+	}
 #else
 	type = bt_buf_get_type(buf);
 	switch (type) {

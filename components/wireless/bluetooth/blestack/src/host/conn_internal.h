@@ -39,6 +39,9 @@ enum {
 	#if defined(BFLB_BLE_AVOID_REMOVE_GATT_SUBSCRIPTION_RISK)
 	BT_CONN_GATT_REMOVE_SUBSCRIPTION_GOING,
 	#endif
+	#if defined(CONFIG_BT_BREDR)
+	BT_CONN_BR_INITIATOR_REF,	/* Outstanding bt_conn_create_br() reference */
+	#endif
 	/* Total number of flags - must be at the end of the enum */
 	BT_CONN_NUM_FLAGS,
 };

@@ -25,6 +25,9 @@
 #include "hci_core.h"
 #include "conn_internal.h"
 #include "l2cap_internal.h"
+#if defined(BFLB_BLE) && !defined(CONFIG_BT_HOST_HCI_TL)
+#include "bl_hci_wrapper.h"
+#endif
 #include "sdp.h"
 #include "a2dp.h"
 #include "hfp_hf.h"
@@ -46,9 +49,11 @@
 
 #define L2CAP_BR_MIN_MTU	48
 #define L2CAP_BR_DEFAULT_MTU	672
+#define L2CAP_BR_CONF_CONTINUATION	BIT(0)
 
 #define L2CAP_BR_PSM_SDP	0x0001
 
+#define L2CAP_BR_SIG_ALLOC_TIMEOUT	K_MSEC(20)
 #define L2CAP_BR_INFO_TIMEOUT		K_SECONDS(4)
 #define L2CAP_BR_CFG_TIMEOUT		K_SECONDS(4)
 #define L2CAP_BR_DISCONN_TIMEOUT	K_SECONDS(1)
@@ -73,6 +78,8 @@ enum {
 
 	/* fixed channels flags */
 	L2CAP_FLAG_FIXED_CONNECTED,		/* fixed connected */
+
+	L2CAP_FLAG_CONF_MTU_PENDING,	/* MTU in an earlier config fragment */
 };
 
 static sys_slist_t br_servers;
@@ -190,7 +197,9 @@ static void l2cap_br_rtx_timeout(struct k_work *work)
 
 	switch (chan->chan.state) {
 	case BT_L2CAP_CONFIG:
-		bt_l2cap_br_chan_disconnect(&chan->chan);
+		if (bt_l2cap_br_chan_disconnect(&chan->chan) == -ENOBUFS) {
+			l2cap_br_chan_cleanup(&chan->chan);
+		}
 		break;
 	case BT_L2CAP_DISCONNECT:
 	case BT_L2CAP_CONNECT:
@@ -215,6 +224,23 @@ static bool l2cap_br_chan_add(struct bt_conn *conn, struct bt_l2cap_chan *chan,
 	bt_l2cap_chan_add(conn, chan, destroy);
 
 	return true;
+}
+
+static struct net_buf *l2cap_br_alloc_sig(void)
+{
+	struct net_buf *buf;
+
+	/* Allow a TX burst to drain, but RX may itself need to process
+	 * completions before more signalling buffers become available.
+	 */
+	buf = bt_l2cap_create_pdu_timeout(&br_sig_pool, 0,
+					  L2CAP_BR_SIG_ALLOC_TIMEOUT);
+#if defined(BFLB_BLE) && !defined(CONFIG_BT_HOST_HCI_TL)
+	if (!buf) {
+		bl_hci_report_rx_loss();
+	}
+#endif
+	return buf;
 }
 
 static uint8_t l2cap_br_get_ident(void)
@@ -266,7 +292,11 @@ static void l2cap_br_get_info(struct bt_l2cap_br *l2cap, uint16_t info_type)
 		return;
 	}
 
-	buf = bt_l2cap_create_pdu(&br_sig_pool, 0);
+	buf = l2cap_br_alloc_sig();
+	if (!buf) {
+		l2cap->info_ident = 0U;
+		return;
+	}
 
 	atomic_set_bit(l2cap->chan.flags, L2CAP_FLAG_SIG_INFO_PENDING);
 	l2cap->info_ident = l2cap_br_get_ident();
@@ -318,6 +348,34 @@ static int l2cap_br_info_rsp(struct bt_l2cap_br *l2cap, uint8_t ident,
 		return 0;
 	}
 
+	if (buf->len < sizeof(*rsp)) {
+		BT_ERR("Too small info rsp packet size");
+		return -EINVAL;
+	}
+
+	if (ident != l2cap->info_ident) {
+		BT_WARN("Idents mismatch");
+		return -EINVAL;
+	}
+
+	rsp = net_buf_pull_mem(buf, sizeof(*rsp));
+	result = sys_le16_to_cpu(rsp->result);
+	type = sys_le16_to_cpu(rsp->type);
+
+	/* Core Vol 3, Part A, 4.11: the fixed channel mask is 8 octets,
+	 * even though only the first octet is used here.
+	 */
+	if (result == BT_L2CAP_INFO_SUCCESS) {
+		if ((type == BT_L2CAP_INFO_FEAT_MASK && buf->len != sizeof(uint32_t)) ||
+		    (type == BT_L2CAP_INFO_FIXED_CHAN && buf->len != sizeof(uint64_t))) {
+			BT_ERR("Invalid info rsp data length %u", buf->len);
+			return -EINVAL;
+		}
+	} else if (buf->len) {
+		BT_ERR("Unexpected data in unsuccessful info rsp");
+		return -EINVAL;
+	}
+
 	if (atomic_test_and_clear_bit(l2cap->chan.flags,
 				      L2CAP_FLAG_SIG_INFO_PENDING)) {
 		/*
@@ -327,27 +385,11 @@ static int l2cap_br_info_rsp(struct bt_l2cap_br *l2cap, uint8_t ident,
 		k_delayed_work_cancel(&l2cap->chan.chan.rtx_work);
 	}
 
-	if (buf->len < sizeof(*rsp)) {
-		BT_ERR("Too small info rsp packet size");
-		err = -EINVAL;
-		goto done;
-	}
-
-	if (ident != l2cap->info_ident) {
-		BT_WARN("Idents mismatch");
-		err = -EINVAL;
-		goto done;
-	}
-
-	rsp = net_buf_pull_mem(buf, sizeof(*rsp));
-	result = sys_le16_to_cpu(rsp->result);
 	if (result != BT_L2CAP_INFO_SUCCESS) {
 		BT_WARN("Result unsuccessful");
 		err = -EINVAL;
 		goto done;
 	}
-
-	type = sys_le16_to_cpu(rsp->type);
 
 	switch (type) {
 	case BT_L2CAP_INFO_FEAT_MASK:
@@ -406,12 +448,15 @@ static int l2cap_br_info_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 	struct bt_l2cap_sig_hdr *hdr_info;
 	uint16_t type;
 
-	if (buf->len < sizeof(*req)) {
-		BT_ERR("Too small info req packet size");
+	if (buf->len != sizeof(*req)) {
+		BT_ERR("Invalid info req packet size");
 		return -EINVAL;
 	}
 
-	rsp_buf = bt_l2cap_create_pdu(&br_sig_pool, 0);
+	rsp_buf = l2cap_br_alloc_sig();
+	if (!rsp_buf) {
+		return -ENOBUFS;
+	}
 
 	type = sys_le16_to_cpu(req->type);
 	BT_DBG("type 0x%04x", type);
@@ -516,13 +561,16 @@ static void l2cap_br_conf_add_mtu(struct net_buf *buf, const uint16_t mtu)
 	net_buf_add_le16(buf, mtu);
 }
 
-static void l2cap_br_conf(struct bt_l2cap_chan *chan)
+static int l2cap_br_conf(struct bt_l2cap_chan *chan)
 {
 	struct bt_l2cap_sig_hdr *hdr;
 	struct bt_l2cap_conf_req *conf;
 	struct net_buf *buf;
 
-	buf = bt_l2cap_create_pdu(&br_sig_pool, 0);
+	buf = l2cap_br_alloc_sig();
+	if (!buf) {
+		return -ENOBUFS;
+	}
 
 	hdr = net_buf_add(buf, sizeof(*hdr));
 	hdr->code = BT_L2CAP_CONF_REQ;
@@ -547,7 +595,9 @@ static void l2cap_br_conf(struct bt_l2cap_chan *chan)
 	 * might be needed to start tracking number of configuration iterations
 	 * on both directions
 	 */
+	bt_l2cap_chan_set_state(chan, BT_L2CAP_CONFIG);
 	l2cap_br_chan_send_req(BR_CHAN(chan), buf, L2CAP_BR_CFG_TIMEOUT);
+	return 0;
 }
 
 enum l2cap_br_conn_security_result {
@@ -635,14 +685,17 @@ l2cap_br_conn_security(struct bt_l2cap_chan *chan, const uint16_t psm)
 	return L2CAP_CONN_SECURITY_REJECT;
 }
 
-static void l2cap_br_send_conn_rsp(struct bt_conn *conn, uint16_t scid,
+static int l2cap_br_send_conn_rsp(struct bt_conn *conn, uint16_t scid,
 				  uint16_t dcid, uint8_t ident, uint16_t result)
 {
 	struct net_buf *buf;
 	struct bt_l2cap_conn_rsp *rsp;
 	struct bt_l2cap_sig_hdr *hdr;
 
-	buf = bt_l2cap_create_pdu(&br_sig_pool, 0);
+	buf = l2cap_br_alloc_sig();
+	if (!buf) {
+		return -ENOBUFS;
+	}
 
 	hdr = net_buf_add(buf, sizeof(*hdr));
 	hdr->code = BT_L2CAP_CONN_RSP;
@@ -661,20 +714,24 @@ static void l2cap_br_send_conn_rsp(struct bt_conn *conn, uint16_t scid,
 	}
 
 	bt_l2cap_send(conn, BT_L2CAP_CID_BR_SIG, buf);
+	return 0;
 }
 
 static int l2cap_br_conn_req_reply(struct bt_l2cap_chan *chan, uint16_t result)
 {
-	/* Send response to connection request only when in acceptor role */
-	if (!atomic_test_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_ACCEPTOR)) {
-		return -ESRCH;
+	int err;
+
+	err = l2cap_br_send_conn_rsp(chan->conn, BR_CHAN(chan)->tx.cid,
+				     BR_CHAN(chan)->rx.cid, chan->ident, result);
+	/* A pending response and its final response share an identifier. */
+	if (err || result != BT_L2CAP_BR_PENDING) {
+		chan->ident = 0U;
+	}
+	if (err || result != BT_L2CAP_BR_SUCCESS) {
+		return err;
 	}
 
-	l2cap_br_send_conn_rsp(chan->conn, BR_CHAN(chan)->tx.cid,
-			       BR_CHAN(chan)->rx.cid, chan->ident, result);
-	chan->ident = 0U;
-
-	return 0;
+	return l2cap_br_conf(chan);
 }
 
 static void l2cap_br_conn_req(struct bt_l2cap_br *l2cap, uint8_t ident,
@@ -686,8 +743,8 @@ static void l2cap_br_conn_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 	struct bt_l2cap_conn_req *req = (void *)buf->data;
 	uint16_t psm, scid, result;
 
-	if (buf->len < sizeof(*req)) {
-		BT_ERR("Too small L2CAP conn req packet size");
+	if (buf->len != sizeof(*req)) {
+		BT_ERR("Invalid L2CAP conn req packet size");
 		return;
 	}
 
@@ -741,7 +798,10 @@ static void l2cap_br_conn_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 
 	chan->required_sec_level = server->sec_level;
 
-	l2cap_br_chan_add(conn, chan, l2cap_br_chan_destroy);
+	if (!l2cap_br_chan_add(conn, chan, l2cap_br_chan_destroy)) {
+		result = BT_L2CAP_BR_ERR_NO_RESOURCES;
+		goto no_chan;
+	}
 	BR_CHAN(chan)->tx.cid = scid;
 	chan->ident = ident;
 	bt_l2cap_chan_set_state(chan, BT_L2CAP_CONNECT);
@@ -765,23 +825,18 @@ static void l2cap_br_conn_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 		break;
 	}
 	/* Reply on connection request as acceptor */
-	l2cap_br_conn_req_reply(chan, result);
-
-	if (result != BT_L2CAP_BR_SUCCESS) {
-		/* Disconnect link when security rules were violated */
-		if (result == BT_L2CAP_BR_ERR_SEC_BLOCK) {
-			if(conn->type == BT_CONN_TYPE_BR){
-				extern void bt_keys_link_key_clear_addr(const bt_addr_t *addr);
-				bt_keys_link_key_clear_addr(&conn->br.dst);
-			}
-			bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
-		}
-
-		return;
+	if (l2cap_br_conn_req_reply(chan, result)) {
+		l2cap_br_chan_cleanup(chan);
 	}
 
-	bt_l2cap_chan_set_state(chan, BT_L2CAP_CONFIG);
-	l2cap_br_conf(chan);
+	/* Disconnect link when security rules were violated */
+	if (result == BT_L2CAP_BR_ERR_SEC_BLOCK) {
+		if (conn->type == BT_CONN_TYPE_BR) {
+			extern void bt_keys_link_key_clear_addr(const bt_addr_t *addr);
+			bt_keys_link_key_clear_addr(&conn->br.dst);
+		}
+		bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
+	}
 	return;
 
 no_chan:
@@ -794,27 +849,77 @@ no_chan:
 	}
 }
 
+struct l2cap_br_conf_opts {
+	const uint8_t *mtu;
+	const struct bt_l2cap_conf_opt *unknown;
+};
+
+/* Validate the entire option list before applying any channel changes. */
+static bool l2cap_br_parse_conf_opts(struct net_buf *buf,
+				     struct l2cap_br_conf_opts *opts)
+{
+	while (buf->len) {
+		const struct bt_l2cap_conf_opt *opt;
+
+		if (buf->len < sizeof(*opt)) {
+			BT_ERR("Truncated L2CAP option header");
+			return false;
+		}
+
+		opt = net_buf_pull_mem(buf, sizeof(*opt));
+		if (buf->len < opt->len) {
+			BT_ERR("Received too short option data");
+			return false;
+		}
+
+		if ((opt->type & BT_L2CAP_CONF_MASK) == BT_L2CAP_CONF_OPT_MTU) {
+			/* Core 4.2 [Vol 3, Part A, 5.1] */
+			if (opt->len != sizeof(uint16_t) || opts->mtu) {
+				BT_ERR("Invalid or duplicate MTU option");
+				return false;
+			}
+			opts->mtu = buf->data;
+		} else if (!(opt->type & BT_L2CAP_CONF_HINT) && !opts->unknown) {
+			opts->unknown = opt;
+		}
+
+		net_buf_pull(buf, opt->len);
+	}
+
+	return true;
+}
+
 static void l2cap_br_conf_rsp(struct bt_l2cap_br *l2cap, uint8_t ident,
 			      uint16_t len, struct net_buf *buf)
 {
 	struct bt_conn *conn = l2cap->chan.chan.conn;
 	struct bt_l2cap_chan *chan;
-	struct bt_l2cap_conf_rsp *rsp = (void *)buf->data;
+	struct bt_l2cap_conf_rsp *rsp;
+	struct l2cap_br_conf_opts opts = { 0 };
 	uint16_t scid, result;
 
-	if (buf->len < sizeof(*rsp)) {
+	if (len < sizeof(*rsp)) {
 		BT_ERR("Too small L2CAP conf rsp packet size");
 		return;
 	}
 
+	rsp = net_buf_pull_mem(buf, sizeof(*rsp));
 	scid = sys_le16_to_cpu(rsp->scid);
 	result = sys_le16_to_cpu(rsp->result);
 
 	BT_DBG("scid 0x%04x flags 0x%02x result 0x%02x len %u", scid, sys_le16_to_cpu(rsp->flags),
-		result, (len - sizeof(*rsp)));
+		result, buf->len);
+
+	/* Core Vol 3, Part A, 4.5: a continuation is not the final
+	 * response. Keep RTX armed and do not complete configuration.
+	 */
+	if ((sys_le16_to_cpu(rsp->flags) & L2CAP_BR_CONF_CONTINUATION) ||
+	    !l2cap_br_parse_conf_opts(buf, &opts)) {
+		return;
+	}
 
 	chan = bt_l2cap_br_lookup_rx_cid(conn, scid);
-	if (!chan) {
+	if (!chan || !L2CAP_BR_CID_IS_DYN(scid)) {
 		BT_ERR("channel mismatch!");
 		return;
 	}
@@ -822,10 +927,6 @@ static void l2cap_br_conf_rsp(struct bt_l2cap_br *l2cap, uint8_t ident,
 	/* Release RTX work since got the response */
 	k_delayed_work_cancel(&chan->rtx_work);
 
-	/*
-	 * TODO: handle other results than success and parse response data if
-	 * available
-	 */
 	switch (result) {
 	case BT_L2CAP_CONF_SUCCESS:
 		atomic_set_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_LCONF_DONE);
@@ -845,7 +946,9 @@ static void l2cap_br_conf_rsp(struct bt_l2cap_br *l2cap, uint8_t ident,
 		break;
 	default:
 		/* currently disconnect channel on non success result */
-		bt_l2cap_chan_disconnect(chan);
+		if (bt_l2cap_chan_disconnect(chan) == -ENOBUFS) {
+			l2cap_br_chan_cleanup(chan);
+		}
 		break;
 	}
 }
@@ -888,7 +991,10 @@ static void l2cap_br_send_reject(struct bt_conn *conn, uint8_t ident,
 	struct bt_l2cap_sig_hdr *hdr;
 	struct net_buf *buf;
 
-	buf = bt_l2cap_create_pdu(&br_sig_pool, 0);
+	buf = l2cap_br_alloc_sig();
+	if (!buf) {
+		return;
+	}
 
 	hdr = net_buf_add(buf, sizeof(*hdr));
 	hdr->code = BT_L2CAP_CMD_REJECT;
@@ -910,33 +1016,6 @@ static void l2cap_br_send_reject(struct bt_conn *conn, uint8_t ident,
 	bt_l2cap_send(conn, BT_L2CAP_CID_BR_SIG, buf);
 }
 
-static uint16_t l2cap_br_conf_opt_mtu(struct bt_l2cap_chan *chan,
-				   struct net_buf *buf, size_t len)
-{
-	uint16_t mtu, result = BT_L2CAP_CONF_SUCCESS;
-
-	/* Core 4.2 [Vol 3, Part A, 5.1] MTU payload length */
-	if (len != 2) {
-		BT_ERR("tx MTU length %zu invalid", len);
-		result = BT_L2CAP_CONF_REJECT;
-		goto done;
-	}
-
-	/* pulling MTU value moves buf data to next option item */
-	mtu = net_buf_pull_le16(buf);
-	if (mtu < L2CAP_BR_MIN_MTU) {
-		result = BT_L2CAP_CONF_UNACCEPT;
-		BR_CHAN(chan)->tx.mtu = L2CAP_BR_MIN_MTU;
-		BT_DBG("tx MTU %u invalid", mtu);
-		goto done;
-	}
-
-	BR_CHAN(chan)->tx.mtu = mtu;
-	BT_DBG("tx MTU %u", mtu);
-done:
-	return result;
-}
-
 static void l2cap_br_conf_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 			      uint16_t len, struct net_buf *buf)
 {
@@ -945,11 +1024,11 @@ static void l2cap_br_conf_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 	struct bt_l2cap_conf_req *req;
 	struct bt_l2cap_sig_hdr *hdr;
 	struct bt_l2cap_conf_rsp *rsp;
-	struct bt_l2cap_conf_opt *opt = NULL;
+	struct l2cap_br_conf_opts opts = { 0 };
+	uint16_t flags, dcid, result = BT_L2CAP_CONF_SUCCESS;
+	uint16_t mtu = L2CAP_BR_DEFAULT_MTU;
 
-	uint16_t flags, dcid, opt_len, hint, result = BT_L2CAP_CONF_SUCCESS;
-
-	if (buf->len < sizeof(*req)) {
+	if (len < sizeof(*req)) {
 		BT_ERR("Too small L2CAP conf req packet size");
 		return;
 	}
@@ -957,12 +1036,11 @@ static void l2cap_br_conf_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 	req = net_buf_pull_mem(buf, sizeof(*req));
 	flags = sys_le16_to_cpu(req->flags);
 	dcid = sys_le16_to_cpu(req->dcid);
-	opt_len = len - sizeof(*req);
 
-	BT_DBG("dcid 0x%04x flags 0x%02x len %u", dcid, flags, opt_len);
+	BT_DBG("dcid 0x%04x flags 0x%02x len %u", dcid, flags, buf->len);
 
 	chan = bt_l2cap_br_lookup_rx_cid(conn, dcid);
-	if (!chan) {
+	if (!chan || !L2CAP_BR_CID_IS_DYN(dcid)) {
 		BT_ERR("rx channel mismatch!");
 		struct bt_l2cap_cmd_reject_cid_data data = {.scid = req->dcid,
 							    .dcid = 0,
@@ -973,50 +1051,29 @@ static void l2cap_br_conf_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 		return;
 	}
 
-	if (!opt_len) {
-		BT_DBG("tx default MTU %u", L2CAP_BR_DEFAULT_MTU);
-		BR_CHAN(chan)->tx.mtu = L2CAP_BR_DEFAULT_MTU;
-		goto send_rsp;
-	}
-
-	while (buf->len >= sizeof(*opt)) {
-		opt = net_buf_pull_mem(buf, sizeof(*opt));
-
-		/* make sure opt object can get safe dereference in iteration */
-		if (buf->len < opt->len) {
-			BT_ERR("Received too short option data");
-			result = BT_L2CAP_CONF_REJECT;
-			break;
-		}
-
-		hint = opt->type & BT_L2CAP_CONF_HINT;
-
-		switch (opt->type & BT_L2CAP_CONF_MASK) {
-		case BT_L2CAP_CONF_OPT_MTU:
-			/* getting MTU modifies buf internals */
-			result = l2cap_br_conf_opt_mtu(chan, buf, opt->len);
-			/*
-			 * MTU is done. For now bailout the loop but later on
-			 * there can be a need to continue checking next options
-			 * that are after MTU value and then goto is not proper
-			 * way out here.
-			 */
-			goto send_rsp;
-		default:
-			if (!hint) {
-				BT_DBG("option %u not handled", opt->type);
-                result = BT_L2CAP_CONF_UNKNOWN_OPTIONS;
-				goto send_rsp;
-			}
-
-			/* Update buffer to point at next option */
-			net_buf_pull(buf, opt->len);
-			break;
+	if (!l2cap_br_parse_conf_opts(buf, &opts) ||
+	    (opts.mtu && atomic_test_bit(BR_CHAN(chan)->flags,
+					 L2CAP_FLAG_CONF_MTU_PENDING))) {
+		result = BT_L2CAP_CONF_REJECT;
+	} else if (opts.unknown) {
+		BT_DBG("option %u not handled", opts.unknown->type);
+		result = BT_L2CAP_CONF_UNKNOWN_OPTIONS;
+	} else if (opts.mtu) {
+		mtu = sys_get_le16(opts.mtu);
+		if (mtu < L2CAP_BR_MIN_MTU) {
+			BT_DBG("tx MTU %u invalid", mtu);
+			result = BT_L2CAP_CONF_UNACCEPT;
 		}
 	}
 
-send_rsp:
-	buf = bt_l2cap_create_pdu(&br_sig_pool, 0);
+	buf = l2cap_br_alloc_sig();
+	if (!buf) {
+		/* The peer may already have answered our request and stopped RTX. */
+		if (chan->state == BT_L2CAP_CONFIG) {
+			l2cap_br_chan_cleanup(chan);
+		}
+		return;
+	}
 
 	hdr = net_buf_add(buf, sizeof(*hdr));
 	hdr->code = BT_L2CAP_CONF_RSP;
@@ -1024,33 +1081,49 @@ send_rsp:
 	rsp = net_buf_add(buf, sizeof(*rsp));
 	(void)memset(rsp, 0, sizeof(*rsp));
 
-	rsp->result = sys_cpu_to_le16(result);
 	rsp->scid = sys_cpu_to_le16(BR_CHAN(chan)->tx.cid);
-    if(flags)
-        rsp->flags = 1;
+	rsp->flags = sys_cpu_to_le16(flags & L2CAP_BR_CONF_CONTINUATION);
 
-	/*
-	 * TODO: If options other than MTU bacame meaningful then processing
-	 * the options chain need to be modified and taken into account when
-	 * sending back to peer.
-	 */
 	if (result == BT_L2CAP_CONF_UNACCEPT) {
-		l2cap_br_conf_add_mtu(buf, BR_CHAN(chan)->tx.mtu);
+		l2cap_br_conf_add_mtu(buf, L2CAP_BR_MIN_MTU);
+	} else if (result == BT_L2CAP_CONF_UNKNOWN_OPTIONS) {
+		size_t opt_len = sizeof(*opts.unknown) + opts.unknown->len;
+
+		if (opt_len > net_buf_tailroom(buf)) {
+			BT_WARN("L2CAP option too large for config response");
+			result = BT_L2CAP_CONF_REJECT;
+		} else {
+			net_buf_add_mem(buf, opts.unknown, opt_len);
+		}
 	}
 
-    if(result == BT_L2CAP_CONF_UNKNOWN_OPTIONS){
-        uint8_t opt_len = 2 + opt->len;//size:opt->type, opt->len, opt->data
-        net_buf_add(buf, opt_len);
-        memcpy(rsp->data, opt, opt_len);
-    }
+	rsp->result = sys_cpu_to_le16(result);
 	hdr->len = sys_cpu_to_le16(buf->len - sizeof(*hdr));
 
 	bt_l2cap_send(conn, BT_L2CAP_CID_BR_SIG, buf);
 
 	if (result != BT_L2CAP_CONF_SUCCESS) {
+		atomic_clear_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONF_MTU_PENDING);
 		return;
 	}
 
+	/* Options can span multiple requests. A final empty or hint-only
+	 * fragment must not overwrite an MTU from an earlier fragment.
+	 */
+	if (flags & L2CAP_BR_CONF_CONTINUATION) {
+		if (opts.mtu) {
+			BR_CHAN(chan)->tx.mtu = mtu;
+			atomic_set_bit(BR_CHAN(chan)->flags,
+				       L2CAP_FLAG_CONF_MTU_PENDING);
+		}
+		return;
+	}
+
+	if (!atomic_test_and_clear_bit(BR_CHAN(chan)->flags,
+				       L2CAP_FLAG_CONF_MTU_PENDING)) {
+		BR_CHAN(chan)->tx.mtu = mtu;
+	}
+	BT_DBG("tx MTU %u", BR_CHAN(chan)->tx.mtu);
 	atomic_set_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_RCONF_DONE);
 
 	if (atomic_test_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_LCONF_DONE) &&
@@ -1098,8 +1171,8 @@ static void l2cap_br_disconn_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 	struct bt_l2cap_disconn_rsp *rsp;
 	struct bt_l2cap_sig_hdr *hdr;
 	uint16_t scid;
-	if (buf->len < sizeof(*req)) {
-		BT_ERR("Too small disconn req packet size");
+	if (buf->len != sizeof(*req)) {
+		BT_ERR("Invalid disconn req packet size");
 		return;
 	}
 
@@ -1118,7 +1191,11 @@ static void l2cap_br_disconn_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 		return;
 	}
 
-	buf = bt_l2cap_create_pdu(&br_sig_pool, 0);
+	buf = l2cap_br_alloc_sig();
+	if (!buf) {
+		bt_l2cap_chan_del(&chan->chan);
+		return;
+	}
 
 	hdr = net_buf_add(buf, sizeof(*hdr));
 	hdr->code = BT_L2CAP_DISCONN_RSP;
@@ -1171,7 +1248,10 @@ int bt_l2cap_br_chan_disconnect(struct bt_l2cap_chan *chan)
 	BT_DBG("chan %p scid 0x%04x dcid 0x%04x", chan, ch->rx.cid,
 	       ch->tx.cid);
 
-	buf = bt_l2cap_create_pdu(&br_sig_pool, 0);
+	buf = l2cap_br_alloc_sig();
+	if (!buf) {
+		return -ENOBUFS;
+	}
 
 	hdr = net_buf_add(buf, sizeof(*hdr));
 	hdr->code = BT_L2CAP_DISCONN_REQ;
@@ -1195,11 +1275,25 @@ static int l2cap_br_echo_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 	struct net_buf *rsp_buf;
 	struct bt_l2cap_sig_hdr *hdr_info;
 
-	rsp_buf = bt_l2cap_create_pdu(&br_sig_pool, 0);
+	rsp_buf = l2cap_br_alloc_sig();
+	if (!rsp_buf) {
+		return -ENOBUFS;
+	}
 
 	hdr_info = net_buf_add(rsp_buf, sizeof(*hdr_info));
+	if (buf->len > net_buf_tailroom(rsp_buf)) {
+		uint16_t mtu = sys_cpu_to_le16(L2CAP_BR_MIN_MTU);
+
+		net_buf_unref(rsp_buf);
+		l2cap_br_send_reject(conn, ident, BT_L2CAP_REJ_MTU_EXCEEDED,
+				     &mtu, sizeof(mtu));
+		return -EMSGSIZE;
+	}
+
 	hdr_info->code = BT_L2CAP_ECHO_RSP;
 	hdr_info->ident = ident;
+	hdr_info->len = sys_cpu_to_le16(buf->len);
+	net_buf_add_mem(rsp_buf, buf->data, buf->len);
 
 	bt_l2cap_send(conn, BT_L2CAP_CID_BR_SIG, rsp_buf);
 	return 0;
@@ -1219,8 +1313,8 @@ static void l2cap_br_disconn_rsp(struct bt_l2cap_br *l2cap, uint8_t ident,
 	struct bt_l2cap_disconn_rsp *rsp = (void *)buf->data;
 	uint16_t dcid;
 
-	if (buf->len < sizeof(*rsp)) {
-		BT_ERR("Too small disconn rsp packet size");
+	if (buf->len != sizeof(*rsp)) {
+		BT_ERR("Invalid disconn rsp packet size");
 		return;
 	}
 
@@ -1258,12 +1352,35 @@ static const struct bt_l2cap_chan_ops avctp_initiator_ops = {
 };
 #endif
 
-int bt_l2cap_br_chan_connect(struct bt_conn *conn, struct bt_l2cap_chan *chan,
-			     uint16_t psm)
+static int l2cap_br_send_conn_req(struct bt_l2cap_chan *chan)
 {
 	struct net_buf *buf;
 	struct bt_l2cap_sig_hdr *hdr;
 	struct bt_l2cap_conn_req *req;
+
+	buf = l2cap_br_alloc_sig();
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	hdr = net_buf_add(buf, sizeof(*hdr));
+	hdr->code = BT_L2CAP_CONN_REQ;
+	hdr->ident = l2cap_br_get_ident();
+	hdr->len = sys_cpu_to_le16(sizeof(*req));
+
+	req = net_buf_add(buf, sizeof(*req));
+	req->psm = sys_cpu_to_le16(chan->psm);
+	req->scid = sys_cpu_to_le16(BR_CHAN(chan)->rx.cid);
+
+	l2cap_br_chan_send_req(BR_CHAN(chan), buf, L2CAP_BR_CONN_TIMEOUT);
+
+	return 0;
+}
+
+int bt_l2cap_br_chan_connect(struct bt_conn *conn, struct bt_l2cap_chan *chan,
+			     uint16_t psm)
+{
+	int err;
 
 	if (!psm) {
 		return -EINVAL;
@@ -1328,20 +1445,11 @@ int bt_l2cap_br_chan_connect(struct bt_conn *conn, struct bt_l2cap_chan *chan,
 		return -EIO;
 	}
 
-	buf = bt_l2cap_create_pdu(&br_sig_pool, 0);
-
-	hdr = net_buf_add(buf, sizeof(*hdr));
-	hdr->code = BT_L2CAP_CONN_REQ;
-	hdr->ident = l2cap_br_get_ident();
-	hdr->len = sys_cpu_to_le16(sizeof(*req));
-
-	req = net_buf_add(buf, sizeof(*req));
-	req->psm = sys_cpu_to_le16(psm);
-	req->scid = sys_cpu_to_le16(BR_CHAN(chan)->rx.cid);
-
-	l2cap_br_chan_send_req(BR_CHAN(chan), buf, L2CAP_BR_CONN_TIMEOUT);
-
-	return 0;
+	err = l2cap_br_send_conn_req(chan);
+	if (err) {
+		l2cap_br_chan_cleanup(chan);
+	}
+	return err;
 }
 
 static void l2cap_br_conn_rsp(struct bt_l2cap_br *l2cap, uint8_t ident,
@@ -1352,8 +1460,8 @@ static void l2cap_br_conn_rsp(struct bt_l2cap_br *l2cap, uint8_t ident,
 	struct bt_l2cap_conn_rsp *rsp = (void *)buf->data;
 	uint16_t dcid, scid, result;
 
-	if (buf->len < sizeof(*rsp)) {
-		BT_ERR("Too small L2CAP conn rsp packet size");
+	if (buf->len != sizeof(*rsp)) {
+		BT_ERR("Invalid L2CAP conn rsp packet size");
 		return;
 	}
 
@@ -1383,9 +1491,10 @@ static void l2cap_br_conn_rsp(struct bt_l2cap_br *l2cap, uint8_t ident,
 	case BT_L2CAP_BR_SUCCESS:
 		chan->ident = 0U;
 		BR_CHAN(chan)->tx.cid = dcid;
-		l2cap_br_conf(chan);
-		bt_l2cap_chan_set_state(chan, BT_L2CAP_CONFIG);
 		atomic_clear_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_PENDING);
+		if (l2cap_br_conf(chan)) {
+			l2cap_br_chan_cleanup(chan);
+		}
 		break;
 	case BT_L2CAP_BR_PENDING:
 		k_delayed_work_submit(&chan->rtx_work, L2CAP_BR_CONN_TIMEOUT);
@@ -1415,147 +1524,117 @@ static int l2cap_br_recv(struct bt_l2cap_chan *chan, struct net_buf *buf)
 	struct bt_l2cap_sig_hdr *hdr;
 	uint16_t len;
 
-	if (buf->len < sizeof(*hdr)) {
-		BT_ERR("Too small L2CAP signaling PDU");
-		return 0;
-	}
+	do {
+		struct net_buf_simple remaining;
+		void *payload;
 
-    uint16_t remain_len = buf->len;
+		if (buf->len < sizeof(*hdr)) {
+			BT_ERR("Too small L2CAP signaling PDU");
+			return 0;
+		}
 
-    //take multi-command in a l2cap packet into consideration.
-    while(remain_len >= sizeof(*hdr))
-    {
-    	hdr = net_buf_pull_mem(buf, sizeof(*hdr));
-    	len = sys_le16_to_cpu(hdr->len);
-    
-    	BT_DBG("Signaling code 0x%02x ident %u len %u", hdr->code,
-    	       hdr->ident, len);
-    
-    	if (buf->len < len) {
-    		BT_ERR("L2CAP length mismatch (%u != %u)", buf->len, len);
-    		return 0;
-    	}
-    
-    	if (!hdr->ident) {
-    		BT_ERR("Invalid ident value in L2CAP PDU");
-    		return 0;
-    	}
-        
-    	switch (hdr->code) {
-    	case BT_L2CAP_INFO_RSP:
-    		l2cap_br_info_rsp(l2cap, hdr->ident, buf);
-    		break;
-    	case BT_L2CAP_INFO_REQ:
-    		l2cap_br_info_req(l2cap, hdr->ident, buf);
-    		break;
-    	case BT_L2CAP_DISCONN_REQ:
-    		l2cap_br_disconn_req(l2cap, hdr->ident, buf);
-    		break;
-    	case BT_L2CAP_CONN_REQ:
-    		l2cap_br_conn_req(l2cap, hdr->ident, buf);
-    		break;
-    	case BT_L2CAP_CONF_RSP:
-    		l2cap_br_conf_rsp(l2cap, hdr->ident, len, buf);
-    		break;
-    	case BT_L2CAP_CONF_REQ:
-    		l2cap_br_conf_req(l2cap, hdr->ident, len, buf);
-    		break;
-    	case BT_L2CAP_DISCONN_RSP:
-    		l2cap_br_disconn_rsp(l2cap, hdr->ident, buf);
-    		break;
-    	case BT_L2CAP_CONN_RSP:
-    		l2cap_br_conn_rsp(l2cap, hdr->ident, buf);
-    		break;
-    	case BT_L2CAP_ECHO_REQ:
-    		l2cap_br_echo_req(l2cap, hdr->ident, buf);
-    		break;
-        case BT_L2CAP_ECHO_RSP:
-            l2cap_br_echo_resp(l2cap, hdr->ident, buf);
-            break;
-    	default:
-    		BT_WARN("Unknown/Unsupported L2CAP PDU code 0x%02x", hdr->code);
-    		l2cap_br_send_reject(chan->conn, hdr->ident,
-    				     BT_L2CAP_REJ_NOT_UNDERSTOOD, NULL, 0);
-    		break;
-    	}
+		hdr = net_buf_pull_mem(buf, sizeof(*hdr));
+		len = sys_le16_to_cpu(hdr->len);
 
-        remain_len -= sizeof(*hdr) + len;
-        if(remain_len >= sizeof(*hdr))
-            net_buf_pull_mem(buf, len);
-        else if(remain_len)
-            l2cap_br_send_reject(chan->conn, hdr->ident, BT_L2CAP_REJ_NOT_UNDERSTOOD, NULL, 0);
-    }
+		BT_DBG("Signaling code 0x%02x ident %u len %u", hdr->code,
+		       hdr->ident, len);
+
+		if (buf->len < len) {
+			BT_ERR("L2CAP length mismatch (%u != %u)", buf->len, len);
+			return 0;
+		}
+
+		if (!hdr->ident) {
+			BT_ERR("Invalid ident value in L2CAP PDU");
+			return 0;
+		}
+
+		/* Save the next command before handlers pull from this one. */
+		payload = net_buf_pull_mem(buf, len);
+		remaining = buf->b;
+		net_buf_simple_init_with_data(&buf->b, payload, len);
+
+		switch (hdr->code) {
+		case BT_L2CAP_INFO_RSP:
+			l2cap_br_info_rsp(l2cap, hdr->ident, buf);
+			break;
+		case BT_L2CAP_INFO_REQ:
+			l2cap_br_info_req(l2cap, hdr->ident, buf);
+			break;
+		case BT_L2CAP_DISCONN_REQ:
+			l2cap_br_disconn_req(l2cap, hdr->ident, buf);
+			break;
+		case BT_L2CAP_CONN_REQ:
+			l2cap_br_conn_req(l2cap, hdr->ident, buf);
+			break;
+		case BT_L2CAP_CONF_RSP:
+			l2cap_br_conf_rsp(l2cap, hdr->ident, len, buf);
+			break;
+		case BT_L2CAP_CONF_REQ:
+			l2cap_br_conf_req(l2cap, hdr->ident, len, buf);
+			break;
+		case BT_L2CAP_DISCONN_RSP:
+			l2cap_br_disconn_rsp(l2cap, hdr->ident, buf);
+			break;
+		case BT_L2CAP_CONN_RSP:
+			l2cap_br_conn_rsp(l2cap, hdr->ident, buf);
+			break;
+		case BT_L2CAP_ECHO_REQ:
+			l2cap_br_echo_req(l2cap, hdr->ident, buf);
+			break;
+		case BT_L2CAP_ECHO_RSP:
+			l2cap_br_echo_resp(l2cap, hdr->ident, buf);
+			break;
+		default:
+			BT_WARN("Unknown/Unsupported L2CAP PDU code 0x%02x", hdr->code);
+			l2cap_br_send_reject(chan->conn, hdr->ident,
+					     BT_L2CAP_REJ_NOT_UNDERSTOOD, NULL, 0);
+			break;
+		}
+
+		buf->b = remaining;
+	} while (buf->len);
+
 	return 0;
 }
 
-static void l2cap_br_conn_pend(struct bt_l2cap_chan *chan, uint8_t status)
+static int l2cap_br_conn_pend(struct bt_l2cap_chan *chan, uint8_t status)
 {
-	struct net_buf *buf;
-	struct bt_l2cap_sig_hdr *hdr;
-	struct bt_l2cap_conn_req *req;
-
 	if (chan->state != BT_L2CAP_CONNECT) {
-		return;
+		return 0;
 	}
 
 	BT_DBG("chan %p status 0x%02x encr 0x%02x", chan, status,
 	       chan->conn->encrypt);
 
-	if (status) {
-		/*
-		 * Security procedure status is non-zero so respond with
-		 * security violation only as channel acceptor.
-		 */
-		l2cap_br_conn_req_reply(chan, BT_L2CAP_BR_ERR_SEC_BLOCK);
-
-		/* Release channel allocated to outgoing connection request */
-		if (atomic_test_bit(BR_CHAN(chan)->flags,
-				    L2CAP_FLAG_CONN_PENDING)) {
-			l2cap_br_chan_cleanup(chan);
-		}
-
-		return;
+	if (!status && !chan->conn->encrypt) {
+		return 0;
 	}
 
-	if (!chan->conn->encrypt) {
-		return;
+	if (atomic_test_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_ACCEPTOR)) {
+		uint16_t result = status ? BT_L2CAP_BR_ERR_SEC_BLOCK :
+					   BT_L2CAP_BR_SUCCESS;
+
+		return l2cap_br_conn_req_reply(chan, result);
 	}
 
-	/*
-	 * For incoming connection state send confirming outstanding
-	 * response and initiate configuration request.
-	 */
-	if (l2cap_br_conn_req_reply(chan, BT_L2CAP_BR_SUCCESS) == 0) {
-		bt_l2cap_chan_set_state(chan, BT_L2CAP_CONFIG);
-		/*
-		 * Initialize config request since remote needs to know
-		 * local MTU segmentation.
-		 */
-		l2cap_br_conf(chan);
-	} else if (atomic_test_and_clear_bit(BR_CHAN(chan)->flags,
-					     L2CAP_FLAG_CONN_PENDING)) {
-		buf = bt_l2cap_create_pdu(&br_sig_pool, 0);
-
-		hdr = net_buf_add(buf, sizeof(*hdr));
-		hdr->code = BT_L2CAP_CONN_REQ;
-		hdr->ident = l2cap_br_get_ident();
-		hdr->len = sys_cpu_to_le16(sizeof(*req));
-
-		req = net_buf_add(buf, sizeof(*req));
-		req->psm = sys_cpu_to_le16(chan->psm);
-		req->scid = sys_cpu_to_le16(BR_CHAN(chan)->rx.cid);
-
-		l2cap_br_chan_send_req(BR_CHAN(chan), buf,
-				       L2CAP_BR_CONN_TIMEOUT);
+	if (!atomic_test_and_clear_bit(BR_CHAN(chan)->flags,
+				       L2CAP_FLAG_CONN_PENDING)) {
+		return 0;
 	}
+
+	return status ? -EIO : l2cap_br_send_conn_req(chan);
 }
 
 void l2cap_br_encrypt_change(struct bt_conn *conn, uint8_t hci_status)
 {
-	struct bt_l2cap_chan *chan;
+	struct bt_l2cap_chan *chan, *next;
 
-	SYS_SLIST_FOR_EACH_CONTAINER(&conn->channels, chan, node) {
-		l2cap_br_conn_pend(chan, hci_status);
+	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&conn->channels, chan, next, node) {
+		if (l2cap_br_conn_pend(chan, hci_status)) {
+			l2cap_br_chan_cleanup(chan);
+			continue;
+		}
 
 		if (chan->ops && chan->ops->encrypt_change) {
 			chan->ops->encrypt_change(chan, hci_status);
@@ -1695,11 +1774,15 @@ int bt_l2cap_br_echo_req(struct bt_conn *conn)
     struct net_buf *rsp_buf;
 	struct bt_l2cap_sig_hdr *hdr_info;
 
-	rsp_buf = bt_l2cap_create_pdu(&br_sig_pool, 0);
+	rsp_buf = l2cap_br_alloc_sig();
+	if (!rsp_buf) {
+		return -ENOBUFS;
+	}
 
 	hdr_info = net_buf_add(rsp_buf, sizeof(*hdr_info));
 	hdr_info->code = BT_L2CAP_ECHO_REQ;
-	hdr_info->ident = ident;
+	hdr_info->ident = l2cap_br_get_ident();
+	hdr_info->len = 0U;
 
 	bt_l2cap_send(conn, BT_L2CAP_CID_BR_SIG, rsp_buf);
 	return 0; 

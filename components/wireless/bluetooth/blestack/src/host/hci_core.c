@@ -44,6 +44,8 @@
 #include "../include/bluetooth/crypto.h"
 #include "settings.h"
 #if defined(BFLB_BLE)
+#include <FreeRTOS.h>
+#include <semphr.h>
 #if defined(CONFIG_BT_HOST_HCI_TL)
 #if defined(CONFIG_BT_HOST_HCI)
 #include "bflb_hci_tl.h"
@@ -141,6 +143,9 @@ static bt_br_discovery_cb_t *discovery_cb;
 struct bt_br_discovery_result *discovery_results;
 static size_t discovery_results_size;
 static size_t discovery_results_count;
+/* A callback may restart discovery with the same results buffer. */
+static u32_t discovery_generation;
+static bool resolving_discovery_names;
 #endif /* CONFIG_BT_BREDR */
 
 #if defined(CONFIG_BT_STACK_PTS)
@@ -191,6 +196,7 @@ void cmd_state_set_init(struct cmd_state_set *state, atomic_t *target, int bit,
 struct cmd_data {
 	/** HCI status of the command completion */
 	u8_t  status;
+	bool expired; /* Do not transmit a timed-out command still waiting for credit. */
 
 	/** The command OpCode that the buffer contains */
 	u16_t opcode;
@@ -199,6 +205,10 @@ struct cmd_data {
 	struct cmd_state_set *state;
 	/** Used by bt_hci_cmd_send_sync. */
 	struct k_sem *sync;
+#if defined(BFLB_BLE) && (configSUPPORT_STATIC_ALLOCATION == 1)
+	/* The M0 malloc failure hook aborts. Reserve one semaphore per slot. */
+	StaticSemaphore_t sync_storage;
+#endif
 };
 
 struct acl_data {
@@ -368,13 +378,27 @@ struct net_buf_pool acl_in_pool;
 
 struct net_buf *bt_hci_cmd_create(u16_t opcode, u8_t param_len)
 {
+	return bt_hci_cmd_create_with_timeout(opcode, param_len, K_FOREVER);
+}
+
+struct net_buf *bt_hci_cmd_create_with_timeout(u16_t opcode, u8_t param_len,
+					       s32_t timeout)
+{
 	struct bt_hci_cmd_hdr *hdr;
 	struct net_buf *buf;
 
 	BT_DBG("opcode 0x%04x param_len %u", opcode, param_len);
 
-	buf = net_buf_alloc(&hci_cmd_pool, K_FOREVER);
-	__ASSERT_NO_MSG(buf);
+#if defined(BFLB_BLE)
+	/* A missing controller credit must not strand every pool waiter. */
+	if (timeout == K_FOREVER) {
+		timeout = HCI_CMD_TIMEOUT;
+	}
+#endif
+	buf = net_buf_alloc(&hci_cmd_pool, timeout);
+	if (!buf) {
+		return NULL;
+	}
 
 	BT_DBG("buf %p", buf);
 
@@ -383,6 +407,7 @@ struct net_buf *bt_hci_cmd_create(u16_t opcode, u8_t param_len)
 	bt_buf_set_type(buf, BT_BUF_CMD);
 
 	cmd(buf)->opcode = opcode;
+	cmd(buf)->expired = false;
 	cmd(buf)->sync = NULL;
 	cmd(buf)->state = NULL;
 
@@ -430,10 +455,25 @@ int bt_hci_cmd_send(u16_t opcode, struct net_buf *buf)
 extern void hast_bt_reset(void);
 uint16_t hci_cmd_to_cnt = 0;
 #endif
+/* Teardown command status is separate from the later link event. Keep
+ * the command budget below the application disconnect deadline. */
+static s32_t command_timeout(u16_t opcode)
+{
+#if defined(BFLB_BLE) && defined(CONFIG_BT_BREDR)
+	if (opcode == BT_HCI_OP_DISCONNECT || opcode == BT_HCI_OP_CONNECT_CANCEL ||
+	    opcode == BT_HCI_OP_INQUIRY_CANCEL) {
+		return K_SECONDS(1);
+	}
+#endif
+	return HCI_CMD_TIMEOUT;
+}
+
 int bt_hci_cmd_send_sync(u16_t opcode, struct net_buf *buf,
 			 struct net_buf **rsp)
 {
 	struct k_sem sync_sem;
+	struct cmd_data *data;
+	unsigned int key;
 	int err;
 
 	if (!buf) {
@@ -454,13 +494,23 @@ int bt_hci_cmd_send_sync(u16_t opcode, struct net_buf *buf,
 
 	BT_DBG("buf %p opcode 0x%04x len %u", buf, opcode, buf->len);
     
-	k_sem_init(&sync_sem, 0, 1);
-	cmd(buf)->sync = &sync_sem;
-
-    #if defined(BFLB_BLE)
-    /*Assign a initial value to status in order to check if hci cmd timeout*/
-    cmd(buf)->status = 0xff;
-    #endif
+	data = cmd(buf);
+#if defined(BFLB_BLE) && (configSUPPORT_STATIC_ALLOCATION == 1)
+	sync_sem.sem.hdl = xSemaphoreCreateCountingStatic(1, 0, &data->sync_storage);
+	sys_dlist_init(&sync_sem.poll_events);
+	err = 0;
+#else
+	err = k_sem_init(&sync_sem, 0, 1);
+#endif
+#if defined(BFLB_BLE)
+	/* bl_port.c returns success even if xSemaphoreCreateCounting failed. */
+	if (err || !sync_sem.sem.hdl) {
+		data->state = NULL;
+		net_buf_unref(buf);
+		return -ENOMEM;
+	}
+#endif
+	data->sync = &sync_sem;
 
 	/* Make sure the buffer stays around until the command completes */
 	net_buf_ref(buf);
@@ -469,16 +519,48 @@ int bt_hci_cmd_send_sync(u16_t opcode, struct net_buf *buf,
     #if defined(BFLB_BLE)
     k_sem_give(&g_poll_sem);
     #endif
-	err = k_sem_take(&sync_sem, HCI_CMD_TIMEOUT);
-    #ifdef BFLB_BLE_PATCH_FREE_ALLOCATED_BUFFER_IN_OS
-    k_sem_delete(&sync_sem);
-    #endif
-	__ASSERT(err == 0, "k_sem_take failed with err %d", err);
-    
-	BT_DBG("opcode 0x%04x status 0x%02x", opcode, cmd(buf)->status);
+	err = k_sem_take(&sync_sem, command_timeout(opcode));
 
-	if (cmd(buf)->status) {
-	    switch (cmd(buf)->status) {
+	/* Completion can win between the wait expiring and taking the lock.
+	 * Detach both stack pointers before deleting the semaphore.
+	 */
+	key = irq_lock();
+	if (!data->sync) {
+		err = 0;
+	} else if (err) {
+		data->expired = true;
+	}
+#if defined(BFLB_BLE) && (defined(BL602) || defined(BL702)) && defined(BFLB_HOST_ASSISTANT)
+	struct cmd_state_set *update = data->state;
+#endif
+	data->sync = NULL;
+	data->state = NULL;
+	irq_unlock(key);
+#ifdef BFLB_BLE_PATCH_FREE_ALLOCATED_BUFFER_IN_OS
+	k_sem_delete(&sync_sem);
+#endif
+#if defined(BFLB_BLE)
+	if (err || data->status == 0xff) {
+		BT_ERR("k_sem_take timeout with opcode 0x%04x", opcode);
+#if (defined(BL602) || defined(BL702)) && defined(BFLB_HOST_ASSISTANT)
+		BT_ERR("Restart and restore bt");
+		hci_cmd_to_cnt++;
+		if (update) {
+			atomic_set_bit_to(update->target, update->bit, update->val);
+		}
+		hast_bt_reset();
+#endif
+		net_buf_unref(buf);
+		return -ETIME;
+	}
+#else
+	__ASSERT(err == 0, "k_sem_take failed with err %d", err);
+#endif
+    
+	BT_DBG("opcode 0x%04x status 0x%02x", opcode, data->status);
+
+	if (data->status) {
+		switch (data->status) {
 		case BT_HCI_ERR_CONN_LIMIT_EXCEEDED:
 			err = -ECONNREFUSED;
 			break;
@@ -491,27 +573,8 @@ int bt_hci_cmd_send_sync(u16_t opcode, struct net_buf *buf,
 		case BT_HCI_ERR_UNSUPP_LL_PARAM_VAL:
 			err = -EINVAL;
 			break;
-	    #if defined(BFLB_BLE)
-	    case 0xff:
-		    err = -ETIME;
-            BT_ERR("k_sem_take timeout with opcode 0x%04x", opcode);
-		    #if (defined(BL602)|| defined(BL702)) && defined(BFLB_HOST_ASSISTANT)
-			BT_ERR("Restart and restore bt");
-			hci_cmd_to_cnt++;
-			if (cmd(buf)->state) {
-  			    struct cmd_state_set *update = cmd(buf)->state;
-  			    atomic_set_bit_to(update->target, update->bit, update->val);
-			}
-            #if defined(BFLB_HOST_ASSISTANT)
-		    hast_bt_reset();
-            #endif
-			#else
-            BT_ASSERT(err == 0);
-			#endif
-			break;
-		#endif
 		default:
-			BT_ERR("status  0x%02x", cmd(buf)->status);
+			BT_ERR("status  0x%02x", data->status);
 			err = -EIO;
 			break;
 		}
@@ -1043,6 +1106,9 @@ int bt_le_auto_conn_cancel(void)
 	struct cmd_state_set state;
 
 	buf = bt_hci_cmd_create(BT_HCI_OP_LE_CREATE_CONN_CANCEL, 0);
+	if (!buf) {
+		return -ENOBUFS;
+	}
 
 	cmd_state_set_init(&state, bt_dev.flags, BT_DEV_AUTO_CONN, false);
 	cmd(buf)->state = &state;
@@ -1200,10 +1266,11 @@ static void hci_disconn_complete(struct net_buf *buf)
 			bt_keys_link_key_clear_addr(&conn->br.dst);
 		}
 	#endif
-		bt_conn_unref(conn);
 	#if defined(CONFIG_BT_BREDR)
+		/* Keep the lookup reference until all observers have taken theirs. */
 		notify_disconnected(conn);
 	#endif
+		bt_conn_unref(conn);
 		return;
 	}
 
@@ -2977,41 +3044,82 @@ static bool eir_has_name(const u8_t *eir)
 	return false;
 }
 
-static void report_discovery_results(void)
+/* Discovery state and result slots are protected by irq_lock on the M0. */
+static bool discovery_active(void)
 {
-	bool resolving_names = false;
-	int i;
+	return atomic_test_bit(bt_dev.flags, BT_DEV_INQUIRY) &&
+	       discovery_cb && discovery_results;
+}
 
-	for (i = 0; i < discovery_results_count; i++) {
-		struct discovery_priv *priv;
-
-		priv = (struct discovery_priv *)&discovery_results[i]._priv;
-
-		if (eir_has_name(discovery_results[i].eir)) {
-			continue;
-		}
-
-		if (request_name(&discovery_results[i].addr,
-				 priv->pscan_rep_mode, priv->clock_offset)) {
-			continue;
-		}
-
-		priv->resolving = 1U;
-		resolving_names = true;
-	}
-
-	if (resolving_names) {
-		return;
-	}
-
+static void clear_discovery(void)
+{
 	atomic_clear_bit(bt_dev.flags, BT_DEV_INQUIRY);
-
-	discovery_cb(discovery_results, discovery_results_count);
-
+	discovery_generation++;
+	resolving_discovery_names = false;
 	discovery_cb = NULL;
 	discovery_results = NULL;
 	discovery_results_size = 0;
 	discovery_results_count = 0;
+}
+
+static void finish_discovery_and_unlock(unsigned int key)
+{
+	bt_br_discovery_cb_t *cb = discovery_cb;
+	struct bt_br_discovery_result *results = discovery_results;
+	size_t count = discovery_results_count;
+
+	clear_discovery();
+	irq_unlock(key);
+	cb(results, count);
+}
+
+static void report_discovery_results(void)
+{
+	bool resolving_names = false;
+	unsigned int key = irq_lock();
+	u32_t generation = discovery_generation;
+
+	if (!discovery_active()) {
+		irq_unlock(key);
+		return;
+	}
+
+	resolving_discovery_names = true;
+	for (size_t i = 0; i < discovery_results_count; i++) {
+		struct bt_br_discovery_result *result = &discovery_results[i];
+		struct discovery_priv *priv = (void *)result->_priv;
+
+		if (eir_has_name(result->eir)) {
+			continue;
+		}
+
+		/* Stop may take ownership of the results during request_name. */
+		bt_addr_t addr = result->addr;
+		u8_t pscan = priv->pscan_rep_mode;
+		u16_t offset = priv->clock_offset;
+		priv->resolving = 1U;
+		irq_unlock(key);
+
+		int err = request_name(&addr, pscan, offset);
+
+		key = irq_lock();
+		if (generation != discovery_generation || !discovery_active()) {
+			irq_unlock(key);
+			return;
+		}
+		if (err) {
+			priv->resolving = 0U;
+			continue;
+		}
+		resolving_names = true;
+	}
+
+	if (resolving_names) {
+		irq_unlock(key);
+		return;
+	}
+
+	finish_discovery_and_unlock(key);
 }
 
 static void inquiry_complete(struct net_buf *buf)
@@ -3025,17 +3133,30 @@ static void inquiry_complete(struct net_buf *buf)
 	report_discovery_results();
 }
 
-static struct bt_br_discovery_result *get_result_slot(const bt_addr_t *addr,
-						      s8_t rssi)
+static struct bt_br_discovery_result *find_discovery_result(const bt_addr_t *addr)
 {
-	struct bt_br_discovery_result *result = NULL;
-	size_t i;
-
-	/* check if already present in results */
-	for (i = 0; i < discovery_results_count; i++) {
+	for (size_t i = 0; i < discovery_results_count; i++) {
 		if (!bt_addr_cmp(addr, &discovery_results[i].addr)) {
 			return &discovery_results[i];
 		}
+	}
+
+	return NULL;
+}
+
+static struct bt_br_discovery_result *get_result_slot(const bt_addr_t *addr,
+						      s8_t rssi)
+{
+	struct bt_br_discovery_result *result;
+	size_t i;
+
+	if (!discovery_active()) {
+		return NULL;
+	}
+
+	result = find_discovery_result(addr);
+	if (result) {
+		return result;
 	}
 
 	/* Pick a new slot (if available) */
@@ -3078,10 +3199,6 @@ static void inquiry_result_with_rssi(struct net_buf *buf)
 {
 	u8_t num_reports = net_buf_pull_u8(buf);
 
-	if (!atomic_test_bit(bt_dev.flags, BT_DEV_INQUIRY)) {
-		return;
-	}
-
 	BT_DBG("number of results: %u", num_reports);
 
 	while (num_reports--) {
@@ -3097,8 +3214,10 @@ static void inquiry_result_with_rssi(struct net_buf *buf)
 		evt = net_buf_pull_mem(buf, sizeof(*evt));
 		BT_DBG("%s rssi %d dBm", bt_addr_str(&evt->addr), evt->rssi);
 
+		unsigned int key = irq_lock();
 		result = get_result_slot(&evt->addr, evt->rssi);
 		if (!result) {
+			irq_unlock(key);
 			return;
 		}
 
@@ -3111,6 +3230,7 @@ static void inquiry_result_with_rssi(struct net_buf *buf)
 
 		/* we could reuse slot so make sure EIR is cleared */
 		(void)memset(result->eir, 0, sizeof(result->eir));
+		irq_unlock(key);
 	}
 }
 
@@ -3120,14 +3240,12 @@ static void extended_inquiry_result(struct net_buf *buf)
 	struct bt_br_discovery_result *result;
 	struct discovery_priv *priv;
 
-	if (!atomic_test_bit(bt_dev.flags, BT_DEV_INQUIRY)) {
-		return;
-	}
-
 	BT_DBG("%s rssi %d dBm", bt_addr_str(&evt->addr), evt->rssi);
 
+	unsigned int key = irq_lock();
 	result = get_result_slot(&evt->addr, evt->rssi);
 	if (!result) {
+		irq_unlock(key);
 		return;
 	}
 
@@ -3138,6 +3256,7 @@ static void extended_inquiry_result(struct net_buf *buf)
 	result->rssi = evt->rssi;
 	memcpy(result->cod, evt->cod, 3);
 	memcpy(result->eir, evt->eir, sizeof(result->eir));
+	irq_unlock(key);
 }
 
 static void remote_name_request_complete(struct net_buf *buf)
@@ -3155,12 +3274,23 @@ static void remote_name_request_complete(struct net_buf *buf)
 		remote_name_complete(evt->name);
 	}
 
-	result = get_result_slot(&evt->bdaddr, 0xff);
+	/* Standalone name requests must not create or complete discovery slots. */
+	unsigned int key = irq_lock();
+	if (!discovery_active()) {
+		irq_unlock(key);
+		return;
+	}
+	result = find_discovery_result(&evt->bdaddr);
 	if (!result) {
+		irq_unlock(key);
 		return;
 	}
 
 	priv = (struct discovery_priv *)&result->_priv;
+	if (!priv->resolving) {
+		irq_unlock(key);
+		return;
+	}
 	priv->resolving = 0U;
 
 	if (evt->status) {
@@ -3214,19 +3344,12 @@ check_names:
 		priv = (struct discovery_priv *)&discovery_results[i]._priv;
 
 		if (priv->resolving) {
+			irq_unlock(key);
 			return;
 		}
 	}
 
-	/* all names resolved, report discovery results */
-	atomic_clear_bit(bt_dev.flags, BT_DEV_INQUIRY);
-
-	discovery_cb(discovery_results, discovery_results_count);
-
-	discovery_cb = NULL;
-	discovery_results = NULL;
-	discovery_results_size = 0;
-	discovery_results_count = 0;
+	finish_discovery_and_unlock(key);
 }
 
 static void link_encr(const u16_t handle)
@@ -3935,10 +4058,9 @@ static void hci_reset_complete(struct net_buf *buf)
 
 	scan_dev_found_cb = NULL;
 #if defined(CONFIG_BT_BREDR)
-	discovery_cb = NULL;
-	discovery_results = NULL;
-	discovery_results_size = 0;
-	discovery_results_count = 0;
+	unsigned int key = irq_lock();
+	clear_discovery();
+	irq_unlock(key);
 #endif /* CONFIG_BT_BREDR */
 
 	flags = (atomic_get(bt_dev.flags) & BT_DEV_PERSISTENT_FLAGS);
@@ -3961,16 +4083,25 @@ static void hci_cmd_done(u16_t opcode, u8_t status, struct net_buf *buf)
 			opcode, cmd(buf)->opcode);
 	}
 
-	if (cmd(buf)->state && !status) {
-		struct cmd_state_set *update = cmd(buf)->state;
+	struct cmd_data *data = cmd(buf);
+	unsigned int key = irq_lock();
+	struct k_sem *sync = data->sync;
+
+	if (data->state && !status) {
+		struct cmd_state_set *update = data->state;
 
 		atomic_set_bit_to(update->target, update->bit, update->val);
 	}
-
-    if (cmd(buf)->sync) {
-		cmd(buf)->status = status;
-		k_sem_give(cmd(buf)->sync);
+	data->state = NULL;
+	if (sync) {
+		/* FreeRTOS may resume the waiter inside the give. Publish the
+		 * result first and keep the give serialized with timeout cleanup.
+		 */
+		data->status = status;
+		data->sync = NULL;
+		k_sem_give(sync);
 	}
+	irq_unlock(key);
 }
 
 static void hci_cmd_complete(struct net_buf *buf)
@@ -4529,7 +4660,20 @@ static void send_cmd(void)
 
 	/* Wait until ncmd > 0 */
 	BT_DBG("calling sem_take_wait");
-	k_sem_take(&bt_dev.ncmd_sem, K_FOREVER);
+	if (k_sem_take(&bt_dev.ncmd_sem, command_timeout(cmd(buf)->opcode))) {
+		/* Do not invent a credit: a late completion still owns sent_cmd. */
+		hci_cmd_done(cmd(buf)->opcode, BT_HCI_ERR_UNSPECIFIED, buf);
+		net_buf_unref(buf);
+		return;
+	}
+	unsigned int key = irq_lock();
+	bool expired = cmd(buf)->expired;
+	irq_unlock(key);
+	if (expired) {
+		k_sem_give(&bt_dev.ncmd_sem);
+		net_buf_unref(buf);
+		return;
+	}
 
 	/* Clear out any existing sent command */
 	if (bt_dev.sent_cmd) {
@@ -8105,7 +8249,7 @@ int bt_br_discovery_start(const struct bt_br_discovery_param *param,
 
 	BT_DBG("");
 
-	if (!valid_br_discov_param(param, cnt)) {
+	if (!param || !results || !cb || !valid_br_discov_param(param, cnt)) {
 		return -EINVAL;
 	}
 
@@ -8118,64 +8262,97 @@ int bt_br_discovery_start(const struct bt_br_discovery_param *param,
 		return err;
 	}
 
-	atomic_set_bit(bt_dev.flags, BT_DEV_INQUIRY);
-
 	(void)memset(results, 0, sizeof(*results) * cnt);
 
+	unsigned int key = irq_lock();
 	discovery_cb = cb;
 	discovery_results = results;
 	discovery_results_size = cnt;
 	discovery_results_count = 0;
+	atomic_set_bit(bt_dev.flags, BT_DEV_INQUIRY);
+	irq_unlock(key);
 
 	return 0;
 }
 
+static void cancel_remote_name(const bt_addr_t *addr)
+{
+	struct bt_hci_cp_remote_name_cancel *cp;
+	struct net_buf *buf;
+
+	/* Name cancellation is best effort once inquiry has been cancelled. */
+	buf = bt_hci_cmd_create_with_timeout(BT_HCI_OP_REMOTE_NAME_CANCEL,
+					     sizeof(*cp), K_NO_WAIT);
+	if (!buf) {
+		return;
+	}
+
+	cp = net_buf_add(buf, sizeof(*cp));
+	bt_addr_copy(&cp->bdaddr, addr);
+	/* No waiter: never multiply the teardown deadline by the result count. */
+	if (bt_hci_cmd_send(BT_HCI_OP_REMOTE_NAME_CANCEL, buf)) {
+		BT_WARN("Could not queue remote name cancellation");
+	}
+}
+
 int bt_br_discovery_stop(void)
 {
+	struct net_buf *buf;
+	unsigned int key;
+	u32_t generation;
 	int err;
-	int i;
 
 	BT_DBG("");
 
-	if (!atomic_test_bit(bt_dev.flags, BT_DEV_INQUIRY)) {
+	key = irq_lock();
+	if (!discovery_active()) {
+		irq_unlock(key);
 		return -EALREADY;
 	}
-
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_INQUIRY_CANCEL, NULL, NULL);
-	if (err) {
-		return err;
+	generation = discovery_generation;
+	/* Inquiry Complete precedes name resolution. The controller disallows
+	 * Inquiry Cancel in that phase, including when it wins the race below.
+	 */
+	if (!resolving_discovery_names) {
+		irq_unlock(key);
+		buf = bt_hci_cmd_create_with_timeout(BT_HCI_OP_INQUIRY_CANCEL, 0,
+						     K_NO_WAIT);
+		err = buf ? bt_hci_cmd_send_sync(BT_HCI_OP_INQUIRY_CANCEL, buf, NULL) : -ENOBUFS;
+		key = irq_lock();
+		if (generation != discovery_generation || !discovery_active()) {
+			irq_unlock(key);
+			return -EALREADY;
+		}
+		if (err && !resolving_discovery_names) {
+			irq_unlock(key);
+			return err;
+		}
 	}
 
-	for (i = 0; i < discovery_results_count; i++) {
-		struct discovery_priv *priv;
-		struct bt_hci_cp_remote_name_cancel *cp;
-		struct net_buf *buf;
-
-		priv = (struct discovery_priv *)&discovery_results[i]._priv;
+	/* Exclude RX completions but keep BT_DEV_INQUIRY busy until all
+	 * pending name cancels have been issued.
+	 */
+	discovery_cb = NULL;
+	for (size_t i = 0; i < discovery_results_count; i++) {
+		struct bt_br_discovery_result *result = &discovery_results[i];
+		struct discovery_priv *priv = (void *)result->_priv;
 
 		if (!priv->resolving) {
 			continue;
 		}
 
-		buf = bt_hci_cmd_create(BT_HCI_OP_REMOTE_NAME_CANCEL,
-					sizeof(*cp));
-		if (!buf) {
-			continue;
+		bt_addr_t addr = result->addr;
+		irq_unlock(key);
+		cancel_remote_name(&addr);
+		key = irq_lock();
+		if (generation != discovery_generation) {
+			irq_unlock(key);
+			return 0;
 		}
-
-		cp = net_buf_add(buf, sizeof(*cp));
-		bt_addr_copy(&cp->bdaddr, &discovery_results[i].addr);
-
-		bt_hci_cmd_send_sync(BT_HCI_OP_REMOTE_NAME_CANCEL, buf, NULL);
 	}
 
-	atomic_clear_bit(bt_dev.flags, BT_DEV_INQUIRY);
-
-	discovery_cb = NULL;
-	discovery_results = NULL;
-	discovery_results_size = 0;
-	discovery_results_count = 0;
-
+	clear_discovery();
+	irq_unlock(key);
 	return 0;
 }
 

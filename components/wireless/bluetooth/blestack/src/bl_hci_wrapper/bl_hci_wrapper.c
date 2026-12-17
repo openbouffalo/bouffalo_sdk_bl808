@@ -16,32 +16,38 @@
 #include "bl_hci_wrapper.h"
 #include "hci_driver.h"
 #include <bt_errno.h>
+#include <hci_err.h>
 #include "byteorder.h"
 #include "hci_onchip.h"
+#include <FreeRTOS.h>
+#include <queue.h>
 
+/* Only ordinary events can wait for an RX buffer. HCI parameter lengths
+ * are one octet (Core Vol 4, Part E, 5.4.4). */
+#define PENDING_EVENT_COUNT 10U
+#if defined(CONFIG_BT_BREDR)
+/* Keep room for a page completion and disconnect per ACL even if the
+ * ordinary deferred-event backlog is saturated. Preserve their RX order. */
+#define LINK_EVENT_RESERVE (2U * CONFIG_BT_MAX_CONN)
+#else
+#define LINK_EVENT_RESERVE 0U
+#endif
+#define PENDING_CAPACITY (PENDING_EVENT_COUNT + LINK_EVENT_RESERVE)
+static struct pending_event {
+    uint8_t code;
+    uint8_t len;
+    uint8_t param[UINT8_MAX];
+} pending[PENDING_CAPACITY];
+static unsigned int pending_head, pending_count;
+static bool draining;
 
-#define DATA_MSG_CNT 10
-
-struct rx_msg_struct data_msg[DATA_MSG_CNT];
-struct k_queue msg_queue;
+extern struct k_fifo recv_fifo;
 #if defined(BFLB_BLE_NOTIFY_ADV_DISCARDED)
 extern void ble_controller_notify_adv_discarded(uint8_t *adv_bd_addr, uint8_t adv_type);
 #endif
 
-struct rx_msg_struct* bl_find_valid_data_msg()
+__attribute__((weak)) void bl_hci_report_rx_loss(void)
 {
-    struct rx_msg_struct empty_msg;
-    memset(&empty_msg, 0, sizeof(struct rx_msg_struct));
-    
-    for(int i = 0; i < DATA_MSG_CNT; i++)
-    {
-        if(!memcmp(&data_msg[i], &empty_msg, sizeof(struct rx_msg_struct)))
-        {
-            return (data_msg + i);
-        }
-    }
-
-    return NULL;
 }
 
 int bl_onchiphci_send_2_controller(struct net_buf *buf)
@@ -122,261 +128,267 @@ int bl_onchiphci_send_2_controller(struct net_buf *buf)
     return bt_onchiphci_send(pkt_type, dest_id, &pkt);
 }
 
-void bl_packet_to_host(uint8_t pkt_type, uint16_t src_id, uint8_t *param, uint8_t param_len, struct net_buf *buf)
+static void drop_rx(struct net_buf *buf, bool discardable)
 {
-    uint16_t tlt_len;
-    bool prio = true;
-    uint8_t nb_h2c_cmd_pkts = 0x01;
-
-    uint8_t *buf_data = net_buf_tail(buf);
-    bt_buf_set_rx_adv(buf, false);
-
-    switch(pkt_type)
-    {
-        case BT_HCI_CMD_CMP_EVT:
-        {
-            tlt_len = BT_HCI_EVT_CC_PARAM_OFFSET + param_len;
-            *buf_data++ = BT_HCI_EVT_CMD_COMPLETE;
-            *buf_data++ = BT_HCI_CCEVT_HDR_PARLEN + param_len;
-            *buf_data++ = nb_h2c_cmd_pkts;
-            sys_put_le16(src_id, buf_data);
-            buf_data += 2; 
-            memcpy(buf_data, param, param_len);
-            break;
-        }
-        case BT_HCI_CMD_STAT_EVT:
-        {
-            tlt_len = BT_HCI_CSEVT_LEN;
-            *buf_data++ = BT_HCI_EVT_CMD_STATUS;
-            *buf_data++ = BT_HCI_CSVT_PARLEN;
-            *buf_data++ = *(uint8_t *)param;
-            *buf_data++ = nb_h2c_cmd_pkts;
-            sys_put_le16(src_id, buf_data);
-            break;
-        }
-        case BT_HCI_LE_EVT:
-        {
-            prio = false;
-            bt_buf_set_type(buf, BT_BUF_EVT);
-            if(param[0] == BT_HCI_EVT_LE_ADVERTISING_REPORT)
-            {
-                bt_buf_set_rx_adv(buf, true);
-            }
-            tlt_len = BT_HCI_EVT_LE_PARAM_OFFSET + param_len;
-            *buf_data++ = BT_HCI_EVT_LE_META_EVENT;
-            *buf_data++ = param_len;
-            memcpy(buf_data, param, param_len);	
-            break;
-        }
-        case BT_HCI_EVT:
-        {
-            /*
-            Notice: If BFLB_BLE_NOT_ALLOCATE_RX_NETBUF_FOR_NUM_OF_COMPLETED_PKTS_EVT is enabled,
-            directly handle BT_HCI_EVT_NUM_COMPLETED_PACKETS in bl_onchiphci_rx_packet_handler instead of bt_recv_prio.
-            */
-            #if !defined (BFLB_BLE_NOT_ALLOCATE_RX_NETBUF_FOR_NUM_OF_COMPLETED_PKTS_EVT)
-            if(src_id != BT_HCI_EVT_NUM_COMPLETED_PACKETS)
-            #endif
-            {
-                prio = false;
-            }
-
-            bt_buf_set_type(buf, BT_BUF_EVT);
-            tlt_len = BT_HCI_EVT_LE_PARAM_OFFSET + param_len;
-            *buf_data++ = src_id;
-            *buf_data++ = param_len;
-            memcpy(buf_data, param, param_len);
-            break;
-        }
-       #if defined(CONFIG_BT_CONN)
-        case BT_HCI_ACL_DATA:
-        {
-            prio = false;
-            bt_buf_set_type(buf, BT_BUF_ACL_IN);
-            tlt_len = bt_onchiphci_handle_rx_acl(param, buf_data);
-            break;
-        }
-        #endif
-        #if !defined(BL702) && !defined(BL602)
-        case BT_HCI_DBG_EVT:
-        {
-            prio = false;
-            bt_buf_set_type(buf, BT_BUF_EVT);
-            tlt_len = BT_HCI_EVT_DBG_PARAM_OFFSET + param_len;
-            *buf_data++ = BT_HCI_EVT_VENDOR;
-            *buf_data++ = param_len;
-            memcpy(buf_data, param, param_len);
-            break;
-        }
-        #endif
-        default:
-        {
-            net_buf_unref(buf);
-            return;
-        }
+    if (buf) {
+        net_buf_unref(buf);
     }
-
-    net_buf_add(buf, tlt_len);
-
-    if(prio)
-    {
-        bt_recv_prio(buf);
+    if (!discardable) {
+        bl_hci_report_rx_loss();
     }
-    else
-    {
-        hci_driver_enque_recvq(buf);
-    }
-
 }
 
-void bl_trigger_queued_msg()
+/* bl_port.c implements k_fifo_put with portMAX_DELAY and an assertion.
+ * The on-chip driver receives pointers to single, unfragmented net_bufs. */
+static void submit_rx(struct net_buf *buf, bool discardable)
 {
-    struct net_buf *buf= NULL;
-    struct rx_msg_struct *msg = NULL;
-    uint8_t *param = NULL;
+    if (bt_buf_get_type(buf) == BT_BUF_EVT && bt_hci_evt_is_prio(buf->data[0])) {
+        bt_recv_prio(buf);
+    } else if (!recv_fifo._queue.hdl || xQueueSend(recv_fifo._queue.hdl, &buf, 0) != pdPASS) {
+        drop_rx(buf, discardable);
+    }
+}
 
-    do
-    {
-        unsigned int lock = irq_lock();
+/* Check and take under the same port critical section as the event drain.
+ * bt_buf_get_rx_avail_cnt counts only the shared HCI RX pool. */
+static struct net_buf *get_unreserved_rx(enum bt_buf_type type)
+{
+#if defined(CONFIG_BT_HCI_ACL_FLOW_CONTROL)
+    if (type == BT_BUF_ACL_IN) {
+        return bt_buf_get_rx(type, K_NO_WAIT);
+    }
+#endif
+    struct net_buf *buf = NULL;
+    unsigned int key = irq_lock();
+    if (!pending_count && !draining && bt_buf_get_rx_avail_cnt() > CONFIG_BT_RX_BUF_RSV_COUNT) {
+        buf = bt_buf_get_rx(type, K_NO_WAIT);
+    }
+    irq_unlock(key);
+    return buf;
+}
 
-        if(k_queue_is_empty(&msg_queue))
-        {
-            irq_unlock(lock);
+#if defined(CONFIG_BT_CONN)
+/* The controller task owns the scratch buffer. The controller copies before
+ * returning a length, even if the configured host buffer is smaller. */
+#if defined(CONFIG_BT_BREDR)
+#define MAX_ACL_PAYLOAD_BYTES 1021U /* Core Vol 2, Part B, 3-DH5 */
+#else
+#define MAX_ACL_PAYLOAD_BYTES 251U /* Core Vol 6, Part B, LE Data Length Extension */
+#endif
+static uint8_t acl_packet[BT_HCI_ACL_HDR_SIZE + MAX_ACL_PAYLOAD_BYTES];
+
+static void receive_acl(uint8_t *param)
+{
+    /* This consumes the EM descriptor and needs the header preceding param.
+     * Always call once on the original message, even when the pool is full. */
+    uint16_t len = bt_onchiphci_handle_rx_acl(param, acl_packet);
+    if (len < BT_HCI_ACL_HDR_SIZE || len > sizeof(acl_packet) || len > CONFIG_BT_RX_BUF_LEN ||
+        sys_get_le16(acl_packet + offsetof(struct bt_hci_acl_hdr, len)) != len - BT_HCI_ACL_HDR_SIZE) {
+        bl_hci_report_rx_loss();
+        return;
+    }
+
+    struct net_buf *buf = get_unreserved_rx(BT_BUF_ACL_IN);
+    if (!buf || net_buf_tailroom(buf) < len) {
+        drop_rx(buf, false);
+        return;
+    }
+    bt_buf_set_rx_adv(buf, false);
+    net_buf_add_mem(buf, acl_packet, len);
+    submit_rx(buf, false);
+}
+#endif
+
+static void receive_command_event(uint8_t type, uint16_t opcode, uint8_t *param, uint8_t len)
+{
+    bool complete = type == BT_HCI_CMD_CMP_EVT;
+    /* A malformed command response must still retire the outstanding
+     * command and return its single credit. Synthesize failure, not success. */
+    struct net_buf *buf = bt_buf_get_cmd_complete(K_NO_WAIT);
+    unsigned int size = complete ? BT_HCI_EVT_CC_PARAM_OFFSET + len : BT_HCI_CSEVT_LEN;
+    uint8_t failure = BT_HCI_ERR_UNSPECIFIED;
+    if (!buf || net_buf_tailroom(buf) < BT_HCI_CSEVT_LEN) {
+        drop_rx(buf, false);
+        return;
+    }
+    if (!param || !len || (complete && len > UINT8_MAX - BT_HCI_CCEVT_HDR_PARLEN) || net_buf_tailroom(buf) < size) {
+        bl_hci_report_rx_loss();
+        complete = false;
+        param = &failure;
+        size = BT_HCI_CSEVT_LEN;
+    }
+    bt_buf_set_rx_adv(buf, false);
+    net_buf_add_u8(buf, complete ? BT_HCI_EVT_CMD_COMPLETE : BT_HCI_EVT_CMD_STATUS);
+    net_buf_add_u8(buf, size - BT_HCI_EVT_HDR_SIZE);
+    if (!complete) {
+        net_buf_add_u8(buf, param[0]);
+    }
+    net_buf_add_u8(buf, 1); /* One HCI command credit. */
+    net_buf_add_le16(buf, opcode);
+    if (complete) {
+        net_buf_add_mem(buf, param, len);
+    }
+    bt_recv_prio(buf);
+}
+
+static bool copy_event(struct net_buf *buf, uint8_t code, const uint8_t *param, uint8_t len)
+{
+    if (net_buf_tailroom(buf) < sizeof(struct bt_hci_evt_hdr) + len) {
+        return false;
+    }
+    bt_buf_set_rx_adv(buf, code == BT_HCI_EVT_LE_META_EVENT && len && param[0] == BT_HCI_EVT_LE_ADVERTISING_REPORT);
+    net_buf_add_u8(buf, code);
+    net_buf_add_u8(buf, len);
+    if (len) {
+        net_buf_add_mem(buf, param, len);
+    }
+    return true;
+}
+
+void bl_trigger_queued_msg(void)
+{
+    /* net_buf_unref calls back here, including on failed delivery. Keep a
+     * single consumer, but never call the host or loss hook under this lock. */
+    unsigned int key = irq_lock();
+    if (draining || !pending_count) {
+        irq_unlock(key);
+        return;
+    }
+    draining = true;
+    while (pending_count) {
+        struct net_buf *buf = bt_buf_get_rx(BT_BUF_EVT, K_NO_WAIT);
+        if (!buf) {
             break;
         }
-
-        if(bt_buf_get_rx_avail_cnt() <= CONFIG_BT_RX_BUF_RSV_COUNT)
-        {
-            irq_unlock(lock);
-            break;
+        struct pending_event *event = &pending[pending_head];
+        bool copied = copy_event(buf, event->code, event->param, event->len);
+        memset(event->param, 0, event->len);
+        pending_head = (pending_head + 1) % PENDING_CAPACITY;
+        pending_count--;
+        irq_unlock(key);
+        if (copied) {
+            submit_rx(buf, false);
+        } else {
+            drop_rx(buf, false);
         }
+        key = irq_lock();
+    }
+    draining = false;
+    irq_unlock(key);
+}
 
-        buf = bt_buf_get_rx(BT_BUF_ACL_IN, K_NO_WAIT);
-        if(!buf)
-        {
-            irq_unlock(lock);
-            break;
-        }
-
-        msg = k_fifo_get(&msg_queue, K_NO_WAIT);
-
-        BT_ASSERT(msg);
-
-        bl_packet_to_host(msg->pkt_type, msg->src_id, msg->param, msg->param_len, buf);
-
-        param = msg->param;
-
-        memset(msg, 0, sizeof(struct rx_msg_struct));
-
-        irq_unlock(lock);
-
-        if(param)
-        {
-            k_free(param);
+/* Return a buffer for immediate delivery, or NULL after deferral or loss.
+ * Publish the slot before a concurrent buffer release can run the drain. */
+static struct net_buf *get_event_or_defer(uint8_t code, const uint8_t *param, uint8_t len)
+{
+    unsigned int key = irq_lock();
+    if (!pending_count && !draining) {
+        struct net_buf *buf = bt_buf_get_rx(BT_BUF_EVT, K_NO_WAIT);
+        if (buf) {
+            irq_unlock(key);
+            return buf;
         }
     }
-    while(buf);
-
+    bool link_event = code == BT_HCI_EVT_CONN_COMPLETE || code == BT_HCI_EVT_DISCONN_COMPLETE;
+    if (pending_count >= (link_event ? PENDING_CAPACITY : PENDING_EVENT_COUNT)) {
+        irq_unlock(key);
+        bl_hci_report_rx_loss();
+        return NULL;
+    }
+    struct pending_event *event = &pending[(pending_head + pending_count) % PENDING_CAPACITY];
+    event->code = code;
+    event->len = len;
+    if (len) {
+        memcpy(event->param, param, len);
+    }
+    pending_count++;
+    irq_unlock(key);
+    return NULL;
 }
 
 static void bl_onchiphci_rx_packet_handler(uint8_t pkt_type, uint16_t src_id, uint8_t *param, uint8_t param_len)
 {
-    struct net_buf *buf = NULL;
-    struct rx_msg_struct *rx_msg = NULL;
-
-    if(pkt_type == BT_HCI_CMD_CMP_EVT || pkt_type == BT_HCI_CMD_STAT_EVT)
-    {
-        buf = bt_buf_get_cmd_complete(K_FOREVER);
-        bl_packet_to_host(pkt_type, src_id, param, param_len, buf);
+    uint8_t code;
+    bool discardable = false;
+    if (!param && pkt_type != BT_HCI_CMD_CMP_EVT && pkt_type != BT_HCI_CMD_STAT_EVT &&
+        (param_len || pkt_type != BT_HCI_EVT)) {
+        bl_hci_report_rx_loss();
         return;
     }
-    #if defined(CONFIG_BT_OBSERVER) || defined(CONFIG_BT_CENTRAL) || defined(CONFIG_BT_ALLROLES)
-    else if(pkt_type == BT_HCI_LE_EVT && param[0] == BT_HCI_EVT_LE_ADVERTISING_REPORT)
-    {
-        if(bt_buf_get_rx_avail_cnt() <= CONFIG_BT_RX_BUF_RSV_COUNT){
-            BT_INFO("Discard adv report.");
-            #if defined(BFLB_BLE_NOTIFY_ADV_DISCARDED)
-            ble_controller_notify_adv_discarded(&param[4], param[2]);
-            #endif
+
+    switch (pkt_type) {
+#if defined(CONFIG_BT_CONN)
+    case BT_HCI_ACL_DATA:
+        receive_acl(param);
+        return;
+#endif
+    case BT_HCI_CMD_CMP_EVT:
+    case BT_HCI_CMD_STAT_EVT:
+        receive_command_event(pkt_type, src_id, param, param_len);
+        return;
+    case BT_HCI_LE_EVT:
+        if (!param_len) {
+            bl_hci_report_rx_loss();
             return;
         }
-        buf = bt_buf_get_rx(BT_BUF_ACL_IN, K_NO_WAIT);
-        if(buf)
-            bl_packet_to_host(pkt_type, src_id, param, param_len, buf);
-        return;
-    }
-    #endif /*(CONFIG_BT_OBSERVER || CONFIG_BT_CENTRAL || CONFIG_BT_ALLROLES)*/
-    else
-    {
-        #if defined(BFLB_BLE_NOT_ALLOCATE_RX_NETBUF_FOR_NUM_OF_COMPLETED_PKTS_EVT)
-        if(pkt_type == BT_HCI_EVT && src_id == BT_HCI_EVT_NUM_COMPLETED_PACKETS){
-            BT_ASSERT(param);
+        code = BT_HCI_EVT_LE_META_EVENT;
+        discardable = param[0] == BT_HCI_EVT_LE_ADVERTISING_REPORT ||
+                      param[0] == BT_HCI_EVT_LE_DIRECT_ADV_REPORT ||
+                      param[0] == BT_HCI_EVT_LE_EXT_ADVERTISING_REPORT;
+        break;
+    case BT_HCI_EVT:
+        code = src_id;
+#if defined(BFLB_BLE_NOT_ALLOCATE_RX_NETBUF_FOR_NUM_OF_COMPLETED_PKTS_EVT)
+        if (code == BT_HCI_EVT_NUM_COMPLETED_PACKETS) {
             extern void hci_num_completed_packets(struct bt_hci_evt_num_completed_packets *evt);
-            hci_num_completed_packets((struct bt_hci_evt_num_completed_packets *)param);
-            return;
-        }else
-        #endif
-        {
-            if(pkt_type != BT_HCI_ACL_DATA){
-                /* Using the reserved buf (CONFIG_BT_RX_BUF_RSV_COUNT) firstly. */
-                buf = bt_buf_get_rx(BT_BUF_ACL_IN, K_NO_WAIT);
-                if(buf){
-                    bl_packet_to_host(pkt_type, src_id, param, param_len, buf);
-                    return;
-                }
+            struct bt_hci_evt_num_completed_packets *evt = (void *)param;
+            if (param_len < sizeof(*evt) || param_len < sizeof(*evt) + evt->num_handles * sizeof(evt->h[0])) {
+                bl_hci_report_rx_loss();
+                return;
             }
-
-            rx_msg = bl_find_valid_data_msg();
+            hci_num_completed_packets(evt);
+            return;
         }
+#endif
+        discardable = code == BT_HCI_EVT_INQUIRY_RESULT_WITH_RSSI || code == BT_HCI_EVT_EXTENDED_INQUIRY_RESULT;
+        break;
+#if !defined(BL702) && !defined(BL602)
+    case BT_HCI_DBG_EVT:
+        code = BT_HCI_EVT_VENDOR;
+        discardable = true;
+        break;
+#endif
+    default:
+        return;
     }
 
-    BT_ASSERT(rx_msg);
-
-    rx_msg->pkt_type = pkt_type;
-    rx_msg->src_id = src_id;
-    rx_msg->param_len = param_len;
-    if(param_len)
-    {
-        rx_msg->param = k_malloc(param_len);
-        memcpy(rx_msg->param, param, param_len);
+    struct net_buf *buf = discardable ? get_unreserved_rx(BT_BUF_EVT) : get_event_or_defer(code, param, param_len);
+    if (!buf) {
+#if defined(BFLB_BLE_NOTIFY_ADV_DISCARDED)
+        if (code == BT_HCI_EVT_LE_META_EVENT && param_len >= 4 + sizeof(bt_addr_t) &&
+            param[0] == BT_HCI_EVT_LE_ADVERTISING_REPORT) {
+            ble_controller_notify_adv_discarded(&param[4], param[2]);
+        }
+#endif
+        return;
     }
-
-    k_fifo_put(&msg_queue, rx_msg);
-
-    bl_trigger_queued_msg();
-
+    if (copy_event(buf, code, param, param_len)) {
+        submit_rx(buf, discardable);
+    } else {
+        drop_rx(buf, discardable);
+    }
 }
 
 uint8_t bl_onchiphci_interface_init(void)
 {
-    for(int i = 0; i < DATA_MSG_CNT; i++)
-    {
-        memset(data_msg + i, 0, sizeof(struct rx_msg_struct));
-    }
-
-    k_queue_init(&msg_queue, DATA_MSG_CNT);
-
     return bt_onchiphci_interface_init(bl_onchiphci_rx_packet_handler);
 }
 
 void bl_onchiphci_interface_deinit(void)
 {
-    struct rx_msg_struct *msg;
-
-    do{
-        msg = k_fifo_get(&msg_queue, K_NO_WAIT);
-        if(msg)
-        {
-            if(msg->param)
-            {
-                k_free(msg->param);
-            }
-        }
-        else
-        {
-            break;
-        }
-    }while(1);
-
-    k_queue_free(&msg_queue);
+    unsigned int key = irq_lock();
+    memset(pending, 0, sizeof(pending));
+    pending_head = 0;
+    pending_count = 0;
+    irq_unlock(key);
 }

@@ -267,6 +267,10 @@ const bt_addr_le_t *bt_lookup_id_addr(u8_t id, const bt_addr_le_t *addr);
 
 int bt_send(struct net_buf *buf);
 
+/* Internal allocation policy for commands that cannot wait for a pool slot. */
+struct net_buf *bt_hci_cmd_create_with_timeout(u16_t opcode, u8_t param_len,
+					       s32_t timeout);
+
 /* Don't require everyone to include keys.h */
 struct bt_keys;
 void bt_id_add(struct bt_keys *keys);

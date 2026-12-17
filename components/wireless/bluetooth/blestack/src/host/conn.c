@@ -89,6 +89,9 @@ static struct bt_conn_tx conn_tx[CONFIG_BT_CONN_TX_MAX];
 K_FIFO_DEFINE(free_tx);
 
 #if defined(CONFIG_BT_BREDR)
+BUILD_ASSERT_MSG(BT_CONN_NUM_FLAGS <= ATOMIC_BITS,
+		 "SDK ABI requires a single flags word in struct bt_conn");
+
 static struct bt_conn sco_conns[CONFIG_BT_MAX_SCO_CONN];
 
 enum pairing_method {
@@ -182,6 +185,22 @@ int bt_conn_enable_peripheral_pref_param_update(struct bt_conn *conn, bool enabl
 
 #endif//BFLB_BLE_GAP_SET_PERIPHERAL_PREF_PARAMS
 
+static void release_initiator_ref(struct bt_conn *conn)
+{
+#if defined(CONFIG_BT_BREDR)
+	/* A BR role switch does not transfer the initiator reference. */
+	if (conn->type == BT_CONN_TYPE_BR) {
+		if (atomic_test_and_clear_bit(conn->flags, BT_CONN_BR_INITIATOR_REF)) {
+			bt_conn_unref(conn);
+		}
+		return;
+	}
+#endif
+	if (conn->role == BT_HCI_ROLE_MASTER) {
+		bt_conn_unref(conn);
+	}
+}
+
 static void notify_connected(struct bt_conn *conn)
 {
 	struct bt_conn_cb *cb;
@@ -203,14 +222,21 @@ static void notify_connected(struct bt_conn *conn)
 		}
 	}
 
-	if(conn->err && (conn->role == BT_HCI_ROLE_MASTER))
-	{	   
-	    bt_conn_unref(conn);
-	}
-
-	if (conn->type == BT_CONN_TYPE_LE && !conn->err) {
+	if (conn->err) {
+		release_initiator_ref(conn);
+	} else if (conn->type == BT_CONN_TYPE_LE) {
 		bt_gatt_connected(conn);
 	}
+}
+
+/* Finish CONNECT -> DISCONNECTED after the transition has been claimed. */
+static void finish_failed_connect(struct bt_conn *conn)
+{
+#if defined(BFLB_BLE_PATCH_FREE_CONN_UPDATE_WORK_WHEN_CANCEL_CONN_IN_CONNECT_STATE)
+	k_delayed_work_free(&conn->update_work);
+#endif
+	notify_connected(conn);
+	bt_conn_unref(conn); /* First state transition reference. */
 }
 
 void notify_disconnected(struct bt_conn *conn)
@@ -233,10 +259,8 @@ void notify_disconnected(struct bt_conn *conn)
 			cb->disconnected(conn, conn->err);
 		}
 	}
-	if(conn->role == BT_HCI_ROLE_MASTER)
-	{
-	    bt_conn_unref(conn);
-	}
+
+	release_initiator_ref(conn);
 }
 
 #if (CONFIG_BT_REMOTE_VERSION)
@@ -639,6 +663,9 @@ struct bt_conn *bt_conn_create_br(const bt_addr_t *peer,
 	struct bt_hci_cp_connect *cp;
 	struct bt_conn *conn;
 	struct net_buf *buf;
+	unsigned int key;
+	bool rejected, active;
+	int err;
 
 	conn = bt_conn_lookup_addr_br(peer);
 	BT_DBG("conn(%p)",conn);
@@ -656,14 +683,14 @@ struct bt_conn *bt_conn_create_br(const bt_addr_t *peer,
 		}
 	}
 
-	conn = bt_conn_add_br(peer);
-	if (!conn) {
+	buf = bt_hci_cmd_create(BT_HCI_OP_CONNECT, sizeof(*cp));
+	if (!buf) {
 		return NULL;
 	}
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_CONNECT, sizeof(*cp));
-	if (!buf) {
-		bt_conn_unref(conn);
+	conn = bt_conn_add_br(peer);
+	if (!conn) {
+		net_buf_unref(buf);
 		return NULL;
 	}
 
@@ -677,16 +704,33 @@ struct bt_conn *bt_conn_create_br(const bt_addr_t *peer,
 	cp->allow_role_switch = param->allow_role_switch ? 0x01 : 0x00;
 	cp->clock_offset = 0x0000; /* TODO used cached clock offset */
 
-	if (bt_hci_cmd_send_sync(BT_HCI_OP_CONNECT, buf, NULL) < 0) {
-		bt_conn_unref(conn);
-		return NULL;
+	/* RX can complete the page and drop both SDK refs during the send. */
+	bt_conn_ref(conn);
+	atomic_set_bit(conn->flags, BT_CONN_BR_INITIATOR_REF);
+	conn->role = BT_CONN_ROLE_MASTER;
+	bt_conn_set_state(conn, BT_CONN_CONNECT);
+
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_CONNECT, buf, NULL);
+
+	/* A timed-out command may still reach the controller. Keep the page
+	 * cancellable. Claim only a definitive rejection not settled by RX.
+	 */
+	key = irq_lock();
+	rejected = err < 0 && err != -ETIME && conn->state == BT_CONN_CONNECT;
+	if (rejected) {
+		conn->err = BT_HCI_ERR_UNSPECIFIED;
+		conn->state = BT_CONN_DISCONNECTED;
+	}
+	active = conn->state == BT_CONN_CONNECT || conn->state == BT_CONN_CONNECTED;
+	irq_unlock(key);
+
+	if (rejected) {
+		finish_failed_connect(conn);
 	}
 
-	bt_conn_set_state(conn, BT_CONN_CONNECT);
-	conn->role = BT_CONN_ROLE_MASTER;
-
-	//bt_conn_unref(conn);
-	return conn;
+	/* The caller borrows the connection, not the send reference. */
+	bt_conn_unref(conn);
+	return active ? conn : NULL;
 }
 
 struct bt_conn *bt_conn_create_sco(const bt_addr_t *peer,const struct esco_para *para)
@@ -1176,7 +1220,8 @@ static int bt_hci_connect_br_cancel(struct bt_conn *conn)
 	struct net_buf *buf, *rsp;
 	int err;
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_CONNECT_CANCEL, sizeof(*cp));
+	buf = bt_hci_cmd_create_with_timeout(BT_HCI_OP_CONNECT_CANCEL,
+					     sizeof(*cp), K_NO_WAIT);
 	if (!buf) {
 		return -ENOBUFS;
 	}
@@ -2036,12 +2081,7 @@ void bt_conn_set_state(struct bt_conn *conn, bt_conn_state_t state)
 			k_poll_signal_raise(&conn_change, 0);
 			/* The last ref will be dropped during cleanup */
 		} else if (old_state == BT_CONN_CONNECT) {
-			/* conn->err will be set in this case */
-			#if defined(BFLB_BLE_PATCH_FREE_CONN_UPDATE_WORK_WHEN_CANCEL_CONN_IN_CONNECT_STATE)
-			k_delayed_work_free(&conn->update_work);
-			#endif
-			notify_connected(conn);
-			bt_conn_unref(conn);
+			finish_failed_connect(conn);
 		} else if (old_state == BT_CONN_CONNECT_SCAN) {
 			/* this indicate LE Create Connection failed */
 			if (conn->err) {
@@ -2319,15 +2359,20 @@ static int bt_hci_disconnect(struct bt_conn *conn, u8_t reason)
 {
 	struct net_buf *buf;
 	struct bt_hci_cp_disconnect *disconn;
+	s32_t timeout = conn->type == BT_CONN_TYPE_BR ? K_NO_WAIT : K_FOREVER;
+	u16_t handle;
+	unsigned int key;
 	int err;
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_DISCONNECT, sizeof(*disconn));
+	buf = bt_hci_cmd_create_with_timeout(BT_HCI_OP_DISCONNECT,
+					     sizeof(*disconn), timeout);
 	if (!buf) {
 		return -ENOBUFS;
 	}
 
+	handle = conn->handle;
 	disconn = net_buf_add(buf, sizeof(*disconn));
-	disconn->handle = sys_cpu_to_le16(conn->handle);
+	disconn->handle = sys_cpu_to_le16(handle);
 	disconn->reason = reason;
 
 	err = bt_hci_cmd_send_sync(BT_HCI_OP_DISCONNECT, buf, NULL);
@@ -2335,7 +2380,12 @@ static int bt_hci_disconnect(struct bt_conn *conn, u8_t reason)
 		return err;
 	}
 
-	bt_conn_set_state(conn, BT_CONN_DISCONNECT);
+	/* Disconnection Complete can run before the command waiter resumes. */
+	key = irq_lock();
+	if (conn->state == BT_CONN_CONNECTED && conn->handle == handle) {
+		bt_conn_set_state(conn, BT_CONN_DISCONNECT);
+	}
+	irq_unlock(key);
 
 	return 0;
 }
