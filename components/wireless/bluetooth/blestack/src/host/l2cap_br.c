@@ -1237,6 +1237,27 @@ static void l2cap_br_disconn_rsp(struct bt_l2cap_br *l2cap, uint8_t ident,
 	bt_l2cap_chan_del(&chan->chan);
 }
 
+#if defined(CONFIG_BT_AVRCP)
+/* libbtprofile.a (avctp.c.o) installs different ops for initiator and
+ * acceptor. The initiator callbacks only check/clear the channel pointer;
+ * the acceptor callbacks also dispatch the registered AVRCP chain events.
+ * Reuse those on outbound channels so both directions notify the profile
+ * after L2CAP configuration, not when the connection request is queued.
+ */
+extern void bt_avctp_l2cap_connected(struct bt_l2cap_chan *chan);
+extern void bt_avctp_connected(struct bt_l2cap_chan *chan);
+extern void bt_avctp_disconnected(struct bt_l2cap_chan *chan);
+extern void bt_avctp_l2cap_encrypt_changed(struct bt_l2cap_chan *chan, u8_t status);
+extern int bt_avctp_recv(struct bt_l2cap_chan *chan, struct net_buf *buf);
+
+static const struct bt_l2cap_chan_ops avctp_initiator_ops = {
+	.connected = bt_avctp_connected,
+	.disconnected = bt_avctp_disconnected,
+	.encrypt_change = bt_avctp_l2cap_encrypt_changed,
+	.recv = bt_avctp_recv,
+};
+#endif
+
 int bt_l2cap_br_chan_connect(struct bt_conn *conn, struct bt_l2cap_chan *chan,
 			     uint16_t psm)
 {
@@ -1282,6 +1303,12 @@ int bt_l2cap_br_chan_connect(struct bt_conn *conn, struct bt_l2cap_chan *chan,
 		return -ENOMEM;
 	}
 
+#if defined(CONFIG_BT_AVRCP)
+	if (psm == BT_L2CAP_PSM_AVCTP && chan->ops &&
+	    chan->ops->connected == bt_avctp_l2cap_connected) {
+		chan->ops = &avctp_initiator_ops;
+	}
+#endif
 	chan->psm = psm;
 	bt_l2cap_chan_set_state(chan, BT_L2CAP_CONNECT);
 	atomic_set_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_PENDING);
