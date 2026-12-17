@@ -5366,7 +5366,15 @@ static int br_init(void)
 	}
 
 	cod_cp = net_buf_add(buf, sizeof(*cod_cp));
+#if defined(CONFIG_BT_CLASS_OF_DEVICE)
+	/* HCI Write Class of Device takes the 24-bit CoD least significant octet first. */
+	BUILD_ASSERT_MSG(CONFIG_BT_CLASS_OF_DEVICE <= 0xffffff, "Invalid Class of Device");
+	u8_t cd[3] = {CONFIG_BT_CLASS_OF_DEVICE & 0xff,
+		       (CONFIG_BT_CLASS_OF_DEVICE >> 8) & 0xff,
+		       CONFIG_BT_CLASS_OF_DEVICE >> 16};
+#else
 	u8_t cd[3] = {0x14, 0x04, 0x24};
+#endif
 	memcpy(cod_cp->cod, cd, 3);
 	err = bt_hci_cmd_send_sync(BT_HCI_OP_WRITE_CLASS_OF_DEVICE, buf, NULL);
 	if (err) {
@@ -6268,7 +6276,9 @@ extern struct net_buf_pool prep_pool;
 #if defined(CONFIG_BT_BREDR)
 extern struct net_buf_pool br_sig_pool;
 extern struct net_buf_pool sdp_pool;
+#if !defined(CONFIG_BT_CUSTOM_RFCOMM)
 extern struct net_buf_pool dummy_pool;
+#endif
 #if defined CONFIG_BT_HFP
 extern struct net_buf_pool hf_pool;
 #endif
@@ -6325,7 +6335,9 @@ int bt_disable_action(void)
     #if defined(CONFIG_BT_BREDR)
     net_buf_deinit(&br_sig_pool);
     net_buf_deinit(&sdp_pool);
+#if !defined(CONFIG_BT_CUSTOM_RFCOMM)
     net_buf_deinit(&dummy_pool);
+#endif
     k_sem_delete(&bt_dev.br.pkts);
     #if defined CONFIG_BT_HFP
     net_buf_deinit(&hf_pool);

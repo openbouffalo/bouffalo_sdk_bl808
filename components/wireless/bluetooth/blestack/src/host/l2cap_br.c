@@ -1864,7 +1864,16 @@ void bt_l2cap_br_init(void)
 	sys_slist_init(&br_servers);
 
 	bt_sdp_init();
+	/* Only one server can own PSM 3. Custom applications provide the
+	 * multiplexer themselves, not the vendor SPP or Hands-Free client.
+	 */
+#if defined(CONFIG_BT_CUSTOM_RFCOMM)
+#if defined(CONFIG_BT_SPP) || defined(CONFIG_BT_HFP)
+#error "Custom RFCOMM cannot be combined with the vendor SPP or HFP profiles"
+#endif
+#else
 	bt_rfcomm_init();
+#endif
 
 	if (IS_ENABLED(CONFIG_BT_SPP)) {
 		bt_spp_init();
