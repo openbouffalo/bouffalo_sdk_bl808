@@ -1027,6 +1027,32 @@ static int ssp_confirm_neg_reply(struct bt_conn *conn)
 				    NULL);
 }
 
+bool bt_conn_get_br_bond(const struct bt_conn *conn, struct bt_br_bond_info *info)
+{
+	const struct bt_keys_link_key *key;
+
+	/* SSP Complete can precede Link Key Notification, which determines
+	 * the no-bond flag. Only export the key after encryption succeeds.
+	 */
+	if (!conn || !info || conn->type != BT_CONN_TYPE_BR ||
+	    conn->state != BT_CONN_CONNECTED || !conn->encrypt ||
+	    conn->sec_level < BT_SECURITY_L2 ||
+	    atomic_test_bit(conn->flags, BT_CONN_BR_NOBOND)) {
+		return false;
+	}
+
+	key = bt_keys_find_link_key(&conn->br.dst);
+	if (!key || key != conn->br.link_key || (key->flags & BT_LINK_KEY_DEBUG)) {
+		return false;
+	}
+
+	info->addr = &key->addr;
+	info->link_key = key->val;
+	info->link_key_size = sizeof(key->val);
+	info->flags = key->flags;
+	return true;
+}
+
 void bt_conn_ssp_auth_complete(struct bt_conn *conn, u8_t status)
 {
 	if (!status) {
@@ -1256,7 +1282,7 @@ int bt_conn_le_start_encryption(struct bt_conn *conn, u8_t rand[8],
 	if (len < sizeof(cp->ltk)) {
 		(void)memset(cp->ltk + len, 0, sizeof(cp->ltk) - len);
 	}
-	BT_WARN("BLE LTK: %s\r\n",bt_hex(ltk,len));
+
 	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_START_ENCRYPTION, buf, NULL);
 }
 #endif /* CONFIG_BT_SMP */

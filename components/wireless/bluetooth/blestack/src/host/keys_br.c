@@ -7,6 +7,7 @@
  */
 
 #include <zephyr.h>
+#include <bt_errno.h>
 #include <string.h>
 #include <atomic.h>
 #include <util.h>
@@ -95,11 +96,7 @@ int bt_keys_init(void)
 	struct bt_link_keys keys = {0};
 	int len = sizeof(struct bt_link_keys);
 
-	memset(&key_list.keys,0,sizeof(struct bt_link_keys));
-	for(int i=0;i<MAX_LINK_KEY_NUMBER;i++){
-		memset(&key_list.keys.link_key[i],0,MAX_LINK_KEY_NUMBER);
-		memset(&key_list.keys.used[i],0,MAX_LINK_KEY_NUMBER);
-	}
+	memset(&key_list.keys, 0, sizeof(key_list.keys));
 
 	key_list.keys.tag = LINK_KEY_TAG;
 	key_list.ops = &ops;
@@ -124,8 +121,9 @@ static int bt_keys_link_key_set(const struct bt_keys_link_key *key)
 	uint8_t exist = 0;
 	int ret = 0;
 
-	for(int i=0;i<sizeof(key_list.keys.link_key);i++){
-		if(!memcmp(&key_list.keys.link_key[i],key,sizeof(*key))){
+	for (size_t i = 0; i < ARRAY_SIZE(key_list.keys.link_key); ++i) {
+		if (key_list.keys.used[i] &&
+		    !memcmp(&key_list.keys.link_key[i], key, sizeof(*key))) {
 			exist = 1;
 			break;
 		}
@@ -146,16 +144,9 @@ static int bt_keys_link_key_set(const struct bt_keys_link_key *key)
 
 static struct bt_keys_link_key* bt_keys_link_key_get(const bt_addr_t *addr)
 {
-	struct bt_keys_link_key *link_key;
-	bt_addr_t *bd_addr = NULL;
-
-	for(int i=0; i<MAX_LINK_KEY_NUMBER;i++){
-		bd_addr = &key_list.keys.link_key[i].addr;
-		if(!bt_addr_cmp(bd_addr,addr)){
-			key_list.keys.used[i] = 1;
-			link_key = &key_list.keys.link_key[i];
-			goto last;
-		}
+	struct bt_keys_link_key *link_key = bt_keys_find_link_key(addr);
+	if (link_key) {
+		return link_key;
 	}
 
 	for(int i=0; i<MAX_LINK_KEY_NUMBER;i++){
@@ -174,6 +165,7 @@ static struct bt_keys_link_key* bt_keys_link_key_get(const bt_addr_t *addr)
 	key_list.keys.key_idx++;
 
 last:
+	memset(link_key, 0, sizeof(*link_key));
 	bt_addr_copy(&link_key->addr, addr);
 	return link_key;
 }
@@ -181,7 +173,7 @@ last:
 static int bt_keys_link_key_del(const struct bt_keys_link_key *key)
 {
 	for(int i=0;i<MAX_LINK_KEY_NUMBER;i++){
-		if(!memcmp(key,&key_list.keys.link_key[i],sizeof(struct bt_keys_link_key))){
+		if (key_list.keys.used[i] && key == &key_list.keys.link_key[i]) {
 			memset(&key_list.keys.link_key[i],0,sizeof(struct bt_keys_link_key));
 			key_list.keys.used[i] = 0;
 			if(key_list.ops && key_list.ops->key_set){
@@ -212,7 +204,7 @@ struct bt_keys_link_key *bt_keys_find_link_key(const bt_addr_t *addr)
 	#else
 
 	struct bt_keys_link_key *key = NULL;
-	int i,len = sizeof(struct bt_keys_link_key);
+	int i;
 
 	BT_DBG("%s", bt_addr_str(addr));
 
@@ -230,14 +222,16 @@ struct bt_keys_link_key *bt_keys_find_link_key(const bt_addr_t *addr)
 
 struct bt_keys_link_key *bt_keys_get_link_key(const bt_addr_t *addr)
 {
-	struct bt_keys_link_key *key;
+#if defined(BFLB_BT_LINK_KEYS_STORE)
+	return bt_keys_link_key_get(addr);
+#else
+	struct bt_keys_link_key *key = bt_keys_find_link_key(addr);
 
-	key = bt_keys_link_key_get(addr);
 	if (key) {
 		return key;
 	}
 
-	key = bt_keys_link_key_get(BT_ADDR_ANY);
+	key = bt_keys_find_link_key(BT_ADDR_ANY);
 	if (key) {
 		bt_addr_copy(&key->addr, addr);
 		BT_DBG("created %p for %s", key, bt_addr_str(addr));
@@ -247,6 +241,7 @@ struct bt_keys_link_key *bt_keys_get_link_key(const bt_addr_t *addr)
 	BT_DBG("unable to create keys for %s", bt_addr_str(addr));
 
 	return NULL;
+#endif
 }
 
 void bt_keys_link_key_clear(struct bt_keys_link_key *link_key)
@@ -291,8 +286,8 @@ void bt_keys_link_key_store(struct bt_keys_link_key *link_key)
 	#endif
 }
 
-void bt_br_foreach_bond(void (*func)(const struct bt_br_bond_info *info, 
-                                     void *user_data), 
+void bt_br_foreach_bond(void (*func)(const struct bt_br_bond_info *info,
+                                     void *user_data),
                         void *user_data)
 {
     #if defined(BFLB_BT_LINK_KEYS_STORE)
@@ -302,35 +297,113 @@ void bt_br_foreach_bond(void (*func)(const struct bt_br_bond_info *info,
             const struct bt_br_bond_info info = {
                 .addr = &key->addr,
                 .link_key = key->val,
-                .link_key_size = sizeof(key->val)
+                .link_key_size = sizeof(key->val),
+                .flags = key->flags,
             };
-            
-            BT_DBG("Found BR/EDR bond: %s, Link Key: %s", 
-                   bt_addr_str(&key->addr),
-                   bt_hex(key->val, sizeof(key->val)));
-            
+
             func(&info, user_data);
         }
     }
     #else
     for (int i = 0; i < ARRAY_SIZE(key_pool); i++) {
         struct bt_keys_link_key *key = &key_pool[i];
-        
+
         if (bt_addr_cmp(&key->addr, BT_ADDR_ANY) != 0) {
             const struct bt_br_bond_info info = {
                 .addr = &key->addr,
                 .link_key = key->val,
-                .link_key_size = sizeof(key->val)
+                .link_key_size = sizeof(key->val),
+                .flags = key->flags,
             };
-            
-            BT_DBG("Found BR/EDR bond: %s, Link Key: %s", 
-                   bt_addr_str(&key->addr),
-                   bt_hex(key->val, sizeof(key->val)));
-            
+
             func(&info, user_data);
         }
     }
     #endif
+}
+
+#if defined(BFLB_BT_LINK_KEYS_STORE) && !defined(CONFIG_BT_SETTINGS)
+static void mark_connection(struct bt_conn *conn, void *data)
+{
+	ARG_UNUSED(conn);
+	*(bool *)data = true;
+}
+
+static bool is_valid_link_key(const u8_t *key, size_t size)
+{
+	bool all_zero = true;
+	bool all_ff = true;
+
+	if (!key || size != sizeof(key_list.keys.link_key[0].val)) {
+		return false;
+	}
+
+	for (size_t i = 0; i < size; ++i) {
+		all_zero &= key[i] == 0;
+		all_ff &= key[i] == 0xff;
+	}
+
+	return !all_zero && !all_ff;
+}
+#endif
+
+int bt_br_replace_bonds(const struct bt_br_bond_info *bonds, size_t count)
+{
+#if defined(BFLB_BT_LINK_KEYS_STORE) && !defined(CONFIG_BT_SETTINGS)
+	struct bt_link_keys replacement = { .tag = LINK_KEY_TAG };
+	bool busy = false;
+	int err = -EINVAL;
+
+	if (count > ARRAY_SIZE(replacement.link_key) || (count && !bonds)) {
+		return -EINVAL;
+	}
+
+	/* Include pending and retiring links that may still cache a slot. */
+	bt_conn_foreach(BT_CONN_TYPE_ALL, mark_connection, &busy);
+	if (busy) {
+		return -EBUSY;
+	}
+
+	/* Stage the whole table before overwriting any host-owned key bytes. */
+	for (size_t i = 0; i < count; ++i) {
+		const struct bt_br_bond_info *bond = &bonds[i];
+		struct bt_keys_link_key *key = &replacement.link_key[i];
+
+		if (!bond->addr || !bt_addr_cmp(bond->addr, BT_ADDR_ANY) ||
+		    !bt_addr_cmp(bond->addr, BT_ADDR_NONE) ||
+		    !is_valid_link_key(bond->link_key, bond->link_key_size) ||
+		    (bond->flags & ~(BT_LINK_KEY_AUTHENTICATED | BT_LINK_KEY_SC))) {
+			goto out;
+		}
+
+		for (size_t j = 0; j < i; ++j) {
+			const struct bt_keys_link_key *prev = &replacement.link_key[j];
+
+			if (!bt_addr_cmp(bond->addr, &prev->addr) ||
+			    !memcmp(bond->link_key, prev->val, sizeof(prev->val))) {
+				goto out;
+			}
+		}
+
+		bt_addr_copy(&key->addr, bond->addr);
+		memcpy(key->val, bond->link_key, sizeof(key->val));
+		key->flags = bond->flags;
+		replacement.used[i] = true;
+	}
+
+	key_list.keys = replacement;
+	err = 0;
+out:
+	/* Volatile stores keep the stack wipe even under optimization. */
+	for (size_t i = 0; i < sizeof(replacement); ++i) {
+		((volatile u8_t *)&replacement)[i] = 0;
+	}
+	return err;
+#else
+	ARG_UNUSED(bonds);
+	ARG_UNUSED(count);
+	return -ENOTSUP;
+#endif
 }
 
 #if !defined(BFLB_BLE)
@@ -358,9 +431,6 @@ static int link_key_set(const char *name, size_t len_rd,
 		BT_ERR("Failed to read value (err %zu)", len);
 		return -EINVAL;
 	}
-
-	BT_DBG("name %s val %s", log_strdup(name),
-	       len ? bt_hex(val, sizeof(val)) : "(null)");
 
 	err = bt_settings_decode_key(name, &le_addr);
 	if (err) {

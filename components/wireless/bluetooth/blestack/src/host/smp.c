@@ -363,8 +363,6 @@ int bt_smp_le_oob_set_tk(struct bt_conn *conn, const uint8_t *tk)
 		return -EINVAL;
 	}
 
-	BT_DBG("%s", bt_hex(tk, 16));
-
 	if (!atomic_test_and_clear_bit(smp->flags, SMP_FLAG_USER)) {
 		return -EINVAL;
 	}
@@ -661,7 +659,6 @@ static int smp_f4(const u8_t *u, const u8_t *v, const u8_t *x,
 
 	BT_DBG("u %s", bt_hex(u, 32));
 	BT_DBG("v %s", bt_hex(v, 32));
-	BT_DBG("x %s z 0x%x", bt_hex(x, 16), z);
 
 	/*
 	 * U, V and Z are concatenated and used as input m to the function
@@ -709,18 +706,12 @@ static int smp_f5(const u8_t *w, const u8_t *n1, const u8_t *n2,
 	u8_t t[16], ws[32];
 	int err;
 
-	BT_DBG("w %s", bt_hex(w, 32));
-	BT_DBG("n1 %s", bt_hex(n1, 16));
-	BT_DBG("n2 %s", bt_hex(n2, 16));
-
 	sys_memcpy_swap(ws, w, 32);
 
 	err = bt_smp_aes_cmac(salt, ws, 32, t);
 	if (err) {
 		return err;
 	}
-
-	BT_DBG("t %s", bt_hex(t, 16));
 
 	sys_memcpy_swap(m + 5, n1, 16);
 	sys_memcpy_swap(m + 21, n2, 16);
@@ -734,8 +725,6 @@ static int smp_f5(const u8_t *w, const u8_t *n1, const u8_t *n2,
 		return err;
 	}
 
-	BT_DBG("mackey %1s", bt_hex(mackey, 16));
-
 	sys_mem_swap(mackey, 16);
 
 	/* counter for ltk is 1 */
@@ -745,8 +734,6 @@ static int smp_f5(const u8_t *w, const u8_t *n1, const u8_t *n2,
 	if (err) {
 		return err;
 	}
-
-	BT_DBG("ltk %s", bt_hex(ltk, 16));
 
 	sys_mem_swap(ltk, 16);
 
@@ -761,10 +748,6 @@ static int smp_f6(const u8_t *w, const u8_t *n1, const u8_t *n2,
 	u8_t m[65];
 	int err;
 
-	BT_DBG("w %s", bt_hex(w, 16));
-	BT_DBG("n1 %s", bt_hex(n1, 16));
-	BT_DBG("n2 %s", bt_hex(n2, 16));
-	BT_DBG("r %s", bt_hex(r, 16));
 	BT_DBG("io_cap %s", bt_hex(iocap, 3));
 	BT_DBG("a1 %s", bt_hex(a1, 7));
 	BT_DBG("a2 %s", bt_hex(a2, 7));
@@ -804,8 +787,6 @@ static int smp_g2(const u8_t u[32], const u8_t v[32],
 
 	BT_DBG("u %s", bt_hex(u, 32));
 	BT_DBG("v %s", bt_hex(v, 32));
-	BT_DBG("x %s", bt_hex(x, 16));
-	BT_DBG("y %s", bt_hex(y, 16));
 
 	sys_memcpy_swap(m, u, 32);
 	sys_memcpy_swap(m + 32, v, 32);
@@ -818,12 +799,9 @@ static int smp_g2(const u8_t u[32], const u8_t v[32],
 	if (err) {
 		return err;
 	}
-	BT_DBG("res %s", bt_hex(xs, 16));
 
 	memcpy(passkey, xs + 12, 4);
 	*passkey = sys_be32_to_cpu(*passkey) % 1000000;
-
-	BT_DBG("passkey %lu", *passkey);
 
 	return 0;
 }
@@ -965,9 +943,6 @@ static int smp_h6(const u8_t w[16], const u8_t key_id[4], u8_t res[16])
 	u8_t key_id_s[4];
 	int err;
 
-	BT_DBG("w %s", bt_hex(w, 16));
-	BT_DBG("key_id %s", bt_hex(key_id, 4));
-
 	sys_memcpy_swap(ws, w, 16);
 	sys_memcpy_swap(key_id_s, key_id, 4);
 
@@ -975,8 +950,6 @@ static int smp_h6(const u8_t w[16], const u8_t key_id[4], u8_t res[16])
 	if (err) {
 		return err;
 	}
-
-	BT_DBG("res %s", bt_hex(res, 16));
 
 	sys_mem_swap(res, 16);
 
@@ -989,9 +962,6 @@ static int smp_h7(const u8_t salt[16], const u8_t w[16], u8_t res[16])
 	u8_t salt_s[16];
 	int err;
 
-	BT_DBG("w %s", bt_hex(w, 16));
-	BT_DBG("salt %s", bt_hex(salt, 16));
-
 	sys_memcpy_swap(ws, w, 16);
 	sys_memcpy_swap(salt_s, salt, 16);
 
@@ -999,8 +969,6 @@ static int smp_h7(const u8_t salt[16], const u8_t w[16], u8_t res[16])
 	if (err) {
 		return err;
 	}
-
-	BT_DBG("res %s", bt_hex(res, 16));
 
 	sys_mem_swap(res, 16);
 
@@ -1051,6 +1019,7 @@ static void sc_derive_link_key(struct bt_smp *smp)
 
 	if (smp_h6(ilk, lebr, link_key->val)) {
 		bt_keys_link_key_clear(link_key);
+		return;
 	}
 
 	link_key->flags |= BT_LINK_KEY_SC;
@@ -1174,7 +1143,8 @@ static void smp_br_derive_ltk(struct bt_smp_br *smp)
 	/* constants as specified in Core Spec Vol.3 Part H 2.4.2.5 */
 	static const u8_t brle[4] = { 0x65, 0x6c, 0x72, 0x62 };
 	struct bt_conn *conn = smp->chan.chan.conn;
-	struct bt_keys_link_key *link_key = conn->br.link_key;
+	struct bt_keys_link_key *link_key = conn->br.link_key ?
+		bt_keys_find_link_key(&conn->br.dst) : NULL;
 	struct bt_keys *keys;
 	bt_addr_le_t addr;
 	u8_t ilk[16];
@@ -2033,8 +2003,6 @@ static int smp_c1(const u8_t k[16], const u8_t r[16],
 	u8_t p1[16], p2[16];
 	int err;
 
-	BT_DBG("k %s", bt_hex(k, 16));
-	BT_DBG("r %s", bt_hex(r, 16));
 	BT_DBG("ia %s", bt_addr_le_str(ia));
 	BT_DBG("ra %s", bt_addr_le_str(ra));
 	BT_DBG("preq %s", bt_hex(preq, 7));
@@ -2502,7 +2470,6 @@ static u8_t legacy_pairing_random(struct bt_smp *smp)
 		}
 
 		memcpy(smp->tk, tmp, sizeof(smp->tk));
-		BT_DBG("generated STK %s", bt_hex(smp->tk, 16));
 
 		atomic_set_bit(smp->flags, SMP_FLAG_ENC_PENDING);
 
@@ -2694,8 +2661,6 @@ static int smp_init(struct bt_smp *smp)
 	if (bt_rand(smp->prnd, 16)) {
 		return BT_SMP_ERR_UNSPECIFIED;
 	}
-
-	BT_DBG("prnd %s", bt_hex(smp->prnd, 16));
 
 	atomic_set_bit(&smp->allowed_cmds, BT_SMP_CMD_PAIRING_FAIL);
 
@@ -4642,9 +4607,6 @@ static int smp_sign_buf(const u8_t *key, u8_t *msg, u16_t len)
 	u8_t key_s[16], tmp[16];
 	int err;
 
-	BT_DBG("Signing msg %s len %u key %s", bt_hex(msg, len), len,
-	       bt_hex(key, 16));
-
 	sys_mem_swap(m, len + sizeof(cnt));
 	sys_memcpy_swap(key_s, key, 16);
 
@@ -4690,9 +4652,6 @@ int bt_smp_sign_verify(struct bt_conn *conn, struct net_buf *buf)
 	cnt = sys_cpu_to_le32(keys->remote_csrk.cnt);
 	memcpy(net_buf_tail(buf) - sizeof(sig), &cnt, sizeof(cnt));
 
-	BT_DBG("Sign data len %zu key %s count %lu", buf->len - sizeof(sig),
-	       bt_hex(keys->remote_csrk.val, 16), keys->remote_csrk.cnt);
-
 	err = smp_sign_buf(keys->remote_csrk.val, buf->data,
 			   buf->len - sizeof(sig));
 	if (err) {
@@ -4731,9 +4690,6 @@ int bt_smp_sign(struct bt_conn *conn, struct net_buf *buf)
 	/* Copy signing count */
 	cnt = sys_cpu_to_le32(keys->local_csrk.cnt);
 	memcpy(net_buf_tail(buf) - 12, &cnt, sizeof(cnt));
-
-	BT_DBG("Sign data len %u key %s count %lu", buf->len,
-	       bt_hex(keys->local_csrk.val, 16), keys->local_csrk.cnt);
 
 	err = smp_sign_buf(keys->local_csrk.val, buf->data, buf->len - 12);
 	if (err) {

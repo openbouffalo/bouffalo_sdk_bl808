@@ -295,8 +295,7 @@ static inline void handle_event(u8_t event, struct net_buf *buf,
 		return;
 	}
 
-	BT_WARN("Unhandled event 0x%02x len %u: %s", event,
-		buf->len, bt_hex(buf->data, buf->len));
+	BT_WARN("Unhandled event 0x%02x len %u", event, buf->len);
 }
 
 static inline bool is_wl_empty(void)
@@ -1198,7 +1197,7 @@ static void hci_disconn_complete(struct net_buf *buf)
 		 */
 		if (conn->type == BT_CONN_TYPE_BR &&
 		    atomic_test_and_clear_bit(conn->flags, BT_CONN_BR_NOBOND)) {
-			bt_keys_link_key_clear(conn->br.link_key);
+			bt_keys_link_key_clear_addr(&conn->br.dst);
 		}
 	#endif
 		bt_conn_unref(conn);
@@ -2446,7 +2445,9 @@ static bool update_sec_level_br(struct bt_conn *conn)
 		return true;
 	}
 
-	if (conn->br.link_key) {
+	/* A cached slot may have been cleared or reused for another peer. */
+	if (conn->br.link_key &&
+	    !bt_addr_cmp(&conn->br.link_key->addr, &conn->br.dst)) {
 		if (conn->br.link_key->flags & BT_LINK_KEY_AUTHENTICATED) {
 			if (conn->encrypt == 0x02) {
 				conn->sec_level = BT_SECURITY_L4;
@@ -2576,8 +2577,6 @@ static void link_key_notify(struct net_buf *buf)
 	struct bt_hci_evt_link_key_notify *evt = (void *)buf->data;
 	struct bt_conn *conn;
 
-        BT_WARN("BREDR Link Key: %s\r\n",bt_hex(evt->link_key,BT_SMP_MAX_ENC_KEY_SIZE));
-	
 	conn = bt_conn_lookup_addr_br(&evt->bdaddr);
 	if (!conn) {
 		BT_ERR("Can't find conn for %s", bt_addr_str(&evt->bdaddr));
@@ -2586,9 +2585,7 @@ static void link_key_notify(struct net_buf *buf)
 
 	BT_DBG("%s, link type 0x%02x", bt_addr_str(&evt->bdaddr), evt->key_type);
 
-	if (!conn->br.link_key) {
-		conn->br.link_key = bt_keys_get_link_key(&evt->bdaddr);
-	}
+	conn->br.link_key = bt_keys_get_link_key(&evt->bdaddr);
 	if (!conn->br.link_key) {
 		BT_ERR("Can't update keys for %s", bt_addr_str(&evt->bdaddr));
 		bt_conn_unref(conn);
@@ -2638,8 +2635,8 @@ static void link_key_notify(struct net_buf *buf)
 		break;
 	default:
 		BT_WARN("Unsupported Link Key type %u", evt->key_type);
-		(void)memset(conn->br.link_key->val, 0,
-			     sizeof(conn->br.link_key->val));
+		bt_keys_link_key_clear(conn->br.link_key);
+		conn->br.link_key = NULL;
 		break;
 	}
 
@@ -2703,10 +2700,7 @@ static void link_key_req(struct net_buf *buf)
 		return;
 	}
 
-	if (!conn->br.link_key) {
-		conn->br.link_key = bt_keys_find_link_key(&evt->bdaddr);
-	}
-
+	conn->br.link_key = bt_keys_find_link_key(&evt->bdaddr);
 	if (!conn->br.link_key) {
 		link_key_neg_reply(&evt->bdaddr);
 		bt_conn_unref(conn);
@@ -3154,9 +3148,10 @@ static void remote_name_request_complete(struct net_buf *buf)
 	int eir_len = 240;
 	u8_t *eir;
 	int i;
-	BT_DBG("remote name:%s", evt->name);
 
-	if (evt->name) {
+	if (!evt->status) {
+		/* A full-length HCI remote name has no trailing NUL. */
+		evt->name[sizeof(evt->name) - 1] = 0;
 		remote_name_complete(evt->name);
 	}
 
@@ -3884,7 +3879,6 @@ static void le_ltk_request(struct net_buf *buf)
 
 	if (bt_smp_request_ltk(conn, evt->rand, evt->ediv, ltk)) {
 		le_ltk_reply(handle, ltk);
-		BT_WARN("BLE LTK: %s\r\n",bt_hex(ltk,BT_SMP_MAX_ENC_KEY_SIZE));
 	} else {
 		le_ltk_neg_reply(handle);
 	}
@@ -4372,9 +4366,7 @@ static void hci_vendor_event(struct net_buf *buf)
 #endif /* CONFIG_BT_HCI_VS_EVT_USER */
 
 	if (IS_ENABLED(CONFIG_BT_HCI_VS_EXT) && !handled) {
-		/* do nothing at present time */
-		BT_WARN("Unhandled vendor-specific event: %s",
-			bt_hex(buf->data, buf->len));
+		BT_WARN("Unhandled vendor-specific event len %u", buf->len);
 	}
 
     if(!handled)
@@ -5813,9 +5805,6 @@ extern void hast_init(struct hast_cb *cb);
 static int bt_init(void)
 {
 	int err;
-    #if defined(CONFIG_BT_STACK_PTS)
-    u8_t dbg_irk[16];
-    #endif
 /*Make sure that freertos is running when set info into flash, because Semaphore is used in ef_set_env*/
 #if defined(BFLB_BLE_PATCH_SETTINGS_LOAD)
     char empty_name[CONFIG_BT_DEVICE_NAME_MAX];
@@ -5854,9 +5843,7 @@ static int bt_init(void)
 		return err;
 	}
 #if defined(CONFIG_BT_STACK_PTS)
-    reverse_bytearray(bt_dev.irk[0], dbg_irk, sizeof(dbg_irk));
-    BT_PTS("Local IRK %s public identity bdaddr %s", 
-               bt_hex(dbg_irk, 16), bt_addr_str(&(bt_dev.id_addr[0].a)));
+	BT_PTS("Public identity bdaddr %s", bt_addr_str(&bt_dev.id_addr[0].a));
 #endif
 
 	k_delayed_work_init(&bt_dev.rpa_update, rpa_timeout);

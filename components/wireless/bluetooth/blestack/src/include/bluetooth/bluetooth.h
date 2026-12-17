@@ -887,9 +887,14 @@ struct bt_bond_info {
 
 /** Information about a bond with a bredr remote device. */
 struct bt_br_bond_info {
-    const bt_addr_t *addr;   // 
-    const u8_t *link_key;    // Link Key
-    size_t link_key_size;    // Link Key size
+	/** Remote device address. */
+	const bt_addr_t *addr;
+	/** Secret link key, copied verbatim. */
+	const u8_t *link_key;
+	/** Link key length in bytes (16). */
+	size_t link_key_size;
+	/** Preserve unchanged: bit 0 authenticated, bit 2 Secure Connections. */
+	u8_t flags;
 };
 
 /** Iterate through all existing LE bonds.
@@ -904,13 +909,37 @@ void bt_foreach_bond(u8_t id, void (*func)(const struct bt_bond_info *info, void
 #if defined(CONFIG_BT_BREDR)
 /** Iterate through all existing BR/EDR bonds.
   *
-  * @param id         Local identity (mostly just BT_ID_DEFAULT).
+  * Copy the address, key bytes and flags inside the callback. The host owns
+  * the data and may reuse the slot after the callback returns.
+  *
   * @param func       Function to call for each bond.
   * @param user_data  Data to pass to the callback function.
   */
-void bt_br_foreach_bond(void (*func)(const struct bt_br_bond_info *info, 
-                                     void *user_data),
+void bt_br_foreach_bond(void (*func)(const struct bt_br_bond_info *info, void *user_data),
                         void *user_data);
+
+struct bt_conn;
+
+/** Get the reusable BR/EDR key of a secured connection.
+ *
+ * Copy the borrowed fields before allowing further host events. Returns
+ * false for temporary keys, disconnected peers and unencrypted links.
+ */
+bool bt_conn_get_br_bond(const struct bt_conn *conn, struct bt_br_bond_info *info);
+
+/** Replace all RAM-only BR/EDR bonds after host initialization.
+ *
+ * Keep the host idle and exclude concurrent bond access and new connections.
+ * Addresses and keys must each be unique and not all zero or all 0xff.
+ * Only authenticated and Secure Connections flag bits are accepted.
+ *
+ * @param bonds Records to copy, or NULL when count is zero.
+ * @param count Number of records (0 to 8). Zero clears all BR/EDR bonds.
+ * @return 0 on success, -EINVAL for invalid input, -EBUSY while connections
+ *         are referenced, or -ENOTSUP without the RAM-only BFLB store.
+ *         Errors leave the current bonds unchanged.
+ */
+int bt_br_replace_bonds(const struct bt_br_bond_info *bonds, size_t count);
 #endif
 
 /**
