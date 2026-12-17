@@ -869,6 +869,14 @@ int bt_br_set_discoverable(bool enable);
  */
 int bt_br_set_connectable(bool enable);
 
+/** Disable and verify both BR/EDR scan modes on an idle controller.
+ *
+ * Synchronous, task context only. Retains host state for outbound discovery
+ * and connections. Returns zero on verified standby, -EBUSY if discovery or
+ * a connection is active, or another negative errno on controller failure.
+ */
+int bt_br_disable_scans(void);
+
 /** Clear pairing information.
   *
   * @param id    Local identity (mostly just BT_ID_DEFAULT).

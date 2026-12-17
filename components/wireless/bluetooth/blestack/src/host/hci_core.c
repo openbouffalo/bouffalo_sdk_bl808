@@ -461,7 +461,8 @@ static s32_t command_timeout(u16_t opcode)
 {
 #if defined(BFLB_BLE) && defined(CONFIG_BT_BREDR)
 	if (opcode == BT_HCI_OP_DISCONNECT || opcode == BT_HCI_OP_CONNECT_CANCEL ||
-	    opcode == BT_HCI_OP_INQUIRY_CANCEL) {
+	    opcode == BT_HCI_OP_INQUIRY_CANCEL || opcode == BT_HCI_OP_WRITE_SCAN_ENABLE ||
+	    opcode == BT_HCI_OP_READ_SCAN_ENABLE) {
 		return K_SECONDS(1);
 	}
 #endif
@@ -8363,7 +8364,8 @@ static int write_scan_enable(u8_t scan)
 
 	BT_DBG("type %u", scan);
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_WRITE_SCAN_ENABLE, 1);
+	buf = bt_hci_cmd_create_with_timeout(BT_HCI_OP_WRITE_SCAN_ENABLE, 1,
+					     scan ? K_FOREVER : K_NO_WAIT);
 	if (!buf) {
 		return -ENOBUFS;
 	}
@@ -8380,6 +8382,52 @@ static int write_scan_enable(u8_t scan)
 			  (scan & BT_BREDR_SCAN_PAGE));
 
 	return 0;
+}
+
+int bt_br_disable_scans(void)
+{
+	struct net_buf *buf, *rsp;
+	int err;
+
+	if (!atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
+		return -EAGAIN;
+	}
+	if (atomic_test_bit(bt_dev.flags, BT_DEV_INQUIRY) ||
+	    bt_conn_get_remote_dev_info(NULL)) {
+		return -EBUSY;
+	}
+
+	/* Core Vol 4 Part E 7.3.18/19. A disconnect clears the host scan
+	 * flags without necessarily issuing Write Scan Enable. Force the
+	 * controller write and verify the result instead of trusting flags.
+	 */
+	err = write_scan_enable(BT_BREDR_SCAN_DISABLED);
+	if (err) {
+		return err;
+	}
+	buf = bt_hci_cmd_create_with_timeout(BT_HCI_OP_READ_SCAN_ENABLE, 0,
+					     K_NO_WAIT);
+	if (!buf) {
+		return -ENOBUFS;
+	}
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_READ_SCAN_ENABLE, buf, &rsp);
+	if (err) {
+		return err;
+	}
+	/* Return parameters: status, then inquiry/page scan mask. */
+	if (rsp->len != 2 || rsp->data[0] || rsp->data[1] != BT_BREDR_SCAN_DISABLED) {
+		err = -EIO;
+	} else if (bt_conn_get_remote_dev_info(NULL) ||
+		   atomic_test_bit(bt_dev.flags, BT_DEV_INQUIRY) ||
+		   atomic_test_bit(bt_dev.flags, BT_DEV_SCANNING) ||
+		   atomic_test_bit(bt_dev.flags, BT_DEV_ADVERTISING)) {
+		/* Do not report standby if an incoming connection raced the
+		 * write, or another user of the controller is running LE.
+		 */
+		err = -EBUSY;
+	}
+	net_buf_unref(rsp);
+	return err;
 }
 
 int bt_br_set_connectable(bool enable)

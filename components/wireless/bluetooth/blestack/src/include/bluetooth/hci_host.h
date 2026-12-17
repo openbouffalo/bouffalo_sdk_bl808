@@ -480,6 +480,7 @@ struct bt_hci_write_local_name {
 
 #define BT_HCI_OP_WRITE_PAGE_TIMEOUT            BT_OP(BT_OGF_BASEBAND, 0x0018)
 
+#define BT_HCI_OP_READ_SCAN_ENABLE              BT_OP(BT_OGF_BASEBAND, 0x0019)
 #define BT_HCI_OP_WRITE_SCAN_ENABLE             BT_OP(BT_OGF_BASEBAND, 0x001a)
 #define BT_BREDR_SCAN_DISABLED                  0x00
 #define BT_BREDR_SCAN_INQUIRY                   0x01
