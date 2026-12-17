@@ -72,6 +72,11 @@ typedef enum bt_l2cap_chan_status {
 	/** Channel output status */
 	BT_L2CAP_STATUS_OUT,
 
+	/** Set before bt_l2cap_chan_connect() for optional BR/EDR channels.
+	 *  Local signalling buffer exhaustion is not an HCI RX loss.
+	 */
+	BT_L2CAP_STATUS_OPTIONAL,
+
 	/* Total number of status - must be at the end of the enum */
 	BT_L2CAP_NUM_STATUS,
 } __packed bt_l2cap_chan_status_t;
@@ -369,6 +374,20 @@ int bt_l2cap_chan_disconnect(struct bt_l2cap_chan *chan);
  *  @return Bytes sent in case of success or negative value in case of error.
  */
 int bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf);
+
+/** @brief Try to queue one BR/EDR SDU without waiting for TX capacity.
+ *
+ *  Call from task context on the single-core FreeRTOS port. The link must
+ *  meet its required security level and at least BT_SECURITY_L2.
+ *
+ *  @param link Connected dynamic BR/EDR channel, valid throughout the call.
+ *  @param data Payload to copy; ownership stays with the caller.
+ *  @param len Payload bytes, nonzero and within the peer MTU and one TX buffer.
+ *
+ *  @return 0 if queued (not delivery confirmation), or a negative errno.
+ */
+int bt_l2cap_br_try_send(struct bt_l2cap_br_chan *link, const void *data,
+			 size_t len);
 
 /** @brief Complete receiving L2CAP channel data
  *

@@ -350,6 +350,7 @@ struct bt_hci_cp_accept_sync_conn_req {
 	u16_t  pkt_type;
 } __packed;
 
+#define BT_HCI_OP_REJECT_SYNC_CONN_REQ          BT_OP(BT_OGF_LINK_CTRL, 0x002a)
 #define BT_HCI_OP_REJECT_CONN_REQ               BT_OP(BT_OGF_LINK_CTRL, 0x000a)
 struct bt_hci_cp_reject_conn_req {
 	bt_addr_t bdaddr;

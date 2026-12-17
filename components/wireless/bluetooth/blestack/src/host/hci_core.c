@@ -2328,13 +2328,14 @@ static void reset_pairing(struct bt_conn *conn)
 #endif /* defined(CONFIG_BT_SMP) || defined(CONFIG_BT_BREDR) */
 
 #if defined(CONFIG_BT_BREDR)
-static int reject_conn(const bt_addr_t *bdaddr, u8_t reason)
+/* Core Vol 4 Part E 7.1: both rejection commands take BD_ADDR and reason. */
+static int reject_link(u16_t opcode, const bt_addr_t *bdaddr, u8_t reason)
 {
 	struct bt_hci_cp_reject_conn_req *cp;
 	struct net_buf *buf;
 	int err;
 
-	buf = bt_hci_cmd_create(BT_HCI_OP_REJECT_CONN_REQ, sizeof(*cp));
+	buf = bt_hci_cmd_create(opcode, sizeof(*cp));
 	if (!buf) {
 		return -ENOBUFS;
 	}
@@ -2343,12 +2344,17 @@ static int reject_conn(const bt_addr_t *bdaddr, u8_t reason)
 	bt_addr_copy(&cp->bdaddr, bdaddr);
 	cp->reason = reason;
 
-	err = bt_hci_cmd_send_sync(BT_HCI_OP_REJECT_CONN_REQ, buf, NULL);
+	err = bt_hci_cmd_send_sync(opcode, buf, NULL);
 	if (err) {
 		return err;
 	}
 
 	return 0;
+}
+
+static int reject_conn(const bt_addr_t *bdaddr, u8_t reason)
+{
+	return reject_link(BT_HCI_OP_REJECT_CONN_REQ, bdaddr, reason);
 }
 
 static int accept_sco_conn(const bt_addr_t *bdaddr, struct bt_conn *sco_conn, uint8_t link_type)
@@ -2446,6 +2452,14 @@ static void conn_req(struct net_buf *buf)
 	       evt->link_type);
 
 	if (evt->link_type != BT_HCI_ACL) {
+		if (IS_ENABLED(CONFIG_BT_REJECT_SCO)) {
+			int err = reject_link(BT_HCI_OP_REJECT_SYNC_CONN_REQ, &evt->bdaddr,
+					      BT_HCI_ERR_INSUFFICIENT_RESOURCES);
+			if (err) {
+				BT_WARN("Cannot reject synchronous link: %d", err);
+			}
+			return;
+		}
 		bt_esco_conn_req(evt);
 		return;
 	}

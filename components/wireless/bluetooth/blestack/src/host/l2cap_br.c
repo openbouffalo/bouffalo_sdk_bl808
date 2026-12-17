@@ -12,6 +12,9 @@
 #include <atomic.h>
 #include <byteorder.h>
 #include <util.h>
+#include <FreeRTOS.h>
+#include <queue.h>
+#include <task.h>
 
 #include <hci_host.h>
 #include <bluetooth.h>
@@ -163,9 +166,26 @@ l2cap_br_chan_alloc_cid(struct bt_conn *conn, struct bt_l2cap_chan *chan)
 	return NULL;
 }
 
+/* Check list ownership as well as conn: removal precedes the disconnected
+ * callback, which runs with chan->conn still set. Caller holds the lock.
+ */
+static bool l2cap_br_attached(struct bt_conn *conn, struct bt_l2cap_chan *chan,
+			      uint16_t scid)
+{
+	return conn && conn->type == BT_CONN_TYPE_BR &&
+	       conn->state == BT_CONN_CONNECTED &&
+	       bt_l2cap_br_lookup_rx_cid(conn, scid) == chan && chan->conn == conn;
+}
+
 static void l2cap_br_chan_cleanup(struct bt_l2cap_chan *chan)
 {
+	taskENTER_CRITICAL();
+	if (!l2cap_br_attached(chan->conn, chan, BR_CHAN(chan)->rx.cid)) {
+		taskEXIT_CRITICAL();
+		return;
+	}
 	bt_l2cap_chan_remove(chan->conn, chan);
+	taskEXIT_CRITICAL();
 	bt_l2cap_chan_del(chan);
 }
 
@@ -213,30 +233,35 @@ static void l2cap_br_rtx_timeout(struct k_work *work)
 static bool l2cap_br_chan_add(struct bt_conn *conn, struct bt_l2cap_chan *chan,
 			      bt_l2cap_chan_destroy_t destroy)
 {
-	struct bt_l2cap_br_chan *ch = l2cap_br_chan_alloc_cid(conn, chan);
-
-	if (!ch) {
-		BT_DBG("Unable to allocate L2CAP CID");
+	/* xTimerCreate allocates memory. Initialise before publishing the
+	 * channel, then select the CID and append as one operation.
+	 */
+	k_delayed_work_init(&chan->rtx_work, l2cap_br_rtx_timeout);
+	taskENTER_CRITICAL();
+	if (conn->state != BT_CONN_CONNECTED ||
+	    !l2cap_br_chan_alloc_cid(conn, chan)) {
+		taskEXIT_CRITICAL();
+		k_delayed_work_del_timer(&chan->rtx_work);
 		return false;
 	}
-
-	k_delayed_work_init(&chan->rtx_work, l2cap_br_rtx_timeout);
 	bt_l2cap_chan_add(conn, chan, destroy);
+	taskEXIT_CRITICAL();
 
 	return true;
 }
 
-static struct net_buf *l2cap_br_alloc_sig(void)
+static struct net_buf *l2cap_br_alloc_sig_for(const struct bt_l2cap_chan *chan)
 {
 	struct net_buf *buf;
 
-	/* Allow a TX burst to drain, but RX may itself need to process
-	 * completions before more signalling buffers become available.
+	/* Optional probes may fail locally but must never block media or be
+	 * mistaken for missing HCI data. Check before any wait for the pool.
 	 */
+	bool optional = chan && atomic_test_bit(chan->status, BT_L2CAP_STATUS_OPTIONAL);
 	buf = bt_l2cap_create_pdu_timeout(&br_sig_pool, 0,
-					  L2CAP_BR_SIG_ALLOC_TIMEOUT);
+					  optional ? K_NO_WAIT : L2CAP_BR_SIG_ALLOC_TIMEOUT);
 #if defined(BFLB_BLE) && !defined(CONFIG_BT_HOST_HCI_TL)
-	if (!buf) {
+	if (!buf && !optional) {
 		bl_hci_report_rx_loss();
 	}
 #endif
@@ -245,13 +270,18 @@ static struct net_buf *l2cap_br_alloc_sig(void)
 
 static uint8_t l2cap_br_get_ident(void)
 {
+	uint8_t id;
+
+	taskENTER_CRITICAL();
 	ident++;
 	/* handle integer overflow (0 is not valid) */
 	if (!ident) {
 		ident++;
 	}
 
-	return ident;
+	id = ident;
+	taskEXIT_CRITICAL();
+	return id;
 }
 
 static void l2cap_br_chan_send_req(struct bt_l2cap_br_chan *chan,
@@ -292,7 +322,7 @@ static void l2cap_br_get_info(struct bt_l2cap_br *l2cap, uint16_t info_type)
 		return;
 	}
 
-	buf = l2cap_br_alloc_sig();
+	buf = l2cap_br_alloc_sig_for(NULL);
 	if (!buf) {
 		l2cap->info_ident = 0U;
 		return;
@@ -453,7 +483,7 @@ static int l2cap_br_info_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 		return -EINVAL;
 	}
 
-	rsp_buf = l2cap_br_alloc_sig();
+	rsp_buf = l2cap_br_alloc_sig_for(NULL);
 	if (!rsp_buf) {
 		return -ENOBUFS;
 	}
@@ -567,7 +597,7 @@ static int l2cap_br_conf(struct bt_l2cap_chan *chan)
 	struct bt_l2cap_conf_req *conf;
 	struct net_buf *buf;
 
-	buf = l2cap_br_alloc_sig();
+	buf = l2cap_br_alloc_sig_for(chan);
 	if (!buf) {
 		return -ENOBUFS;
 	}
@@ -692,7 +722,7 @@ static int l2cap_br_send_conn_rsp(struct bt_conn *conn, uint16_t scid,
 	struct bt_l2cap_conn_rsp *rsp;
 	struct bt_l2cap_sig_hdr *hdr;
 
-	buf = l2cap_br_alloc_sig();
+	buf = l2cap_br_alloc_sig_for(NULL);
 	if (!buf) {
 		return -ENOBUFS;
 	}
@@ -924,10 +954,11 @@ static void l2cap_br_conf_rsp(struct bt_l2cap_br *l2cap, uint8_t ident,
 		return;
 	}
 
-	/* Release RTX work since got the response */
-	k_delayed_work_cancel(&chan->rtx_work);
-
+	/* A successful response alone does not finish bidirectional
+	 * configuration. Keep RTX armed until the peer configures too. */
 	switch (result) {
+	case BT_L2CAP_CONF_PENDING:
+		return;
 	case BT_L2CAP_CONF_SUCCESS:
 		atomic_set_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_LCONF_DONE);
 
@@ -938,6 +969,7 @@ static void l2cap_br_conf_rsp(struct bt_l2cap_br *l2cap, uint8_t ident,
 			       BR_CHAN(chan)->rx.cid, BR_CHAN(chan)->rx.mtu,
 			       BR_CHAN(chan)->tx.cid, BR_CHAN(chan)->tx.mtu);
 
+			k_delayed_work_cancel(&chan->rtx_work);
 			bt_l2cap_chan_set_state(chan, BT_L2CAP_CONNECTED);
 			if (chan->ops && chan->ops->connected) {
 				chan->ops->connected(chan);
@@ -991,7 +1023,7 @@ static void l2cap_br_send_reject(struct bt_conn *conn, uint8_t ident,
 	struct bt_l2cap_sig_hdr *hdr;
 	struct net_buf *buf;
 
-	buf = l2cap_br_alloc_sig();
+	buf = l2cap_br_alloc_sig_for(NULL);
 	if (!buf) {
 		return;
 	}
@@ -1066,7 +1098,7 @@ static void l2cap_br_conf_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 		}
 	}
 
-	buf = l2cap_br_alloc_sig();
+	buf = l2cap_br_alloc_sig_for(chan);
 	if (!buf) {
 		/* The peer may already have answered our request and stopped RTX. */
 		if (chan->state == BT_L2CAP_CONFIG) {
@@ -1132,6 +1164,7 @@ static void l2cap_br_conf_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 		       BR_CHAN(chan)->rx.cid, BR_CHAN(chan)->rx.mtu,
 		       BR_CHAN(chan)->tx.cid, BR_CHAN(chan)->tx.mtu);
 
+		k_delayed_work_cancel(&chan->rtx_work);
 		bt_l2cap_chan_set_state(chan, BT_L2CAP_CONNECTED);
 		if (chan->ops && chan->ops->connected) {
 			chan->ops->connected(chan);
@@ -1191,7 +1224,7 @@ static void l2cap_br_disconn_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 		return;
 	}
 
-	buf = l2cap_br_alloc_sig();
+	buf = l2cap_br_alloc_sig_for(&chan->chan);
 	if (!buf) {
 		bt_l2cap_chan_del(&chan->chan);
 		return;
@@ -1229,28 +1262,53 @@ static void l2cap_br_disconnected(struct bt_l2cap_chan *chan)
 
 int bt_l2cap_br_chan_disconnect(struct bt_l2cap_chan *chan)
 {
-	struct bt_conn *conn = chan->conn;
+	struct bt_l2cap_br_chan *ch = BR_CHAN(chan);
+	struct bt_conn *conn;
 	struct net_buf *buf;
 	struct bt_l2cap_disconn_req *req;
 	struct bt_l2cap_sig_hdr *hdr;
-	struct bt_l2cap_br_chan *ch;
+	bt_l2cap_chan_state_t state;
+	uint16_t scid, dcid;
+	int err;
 
-	if (!conn) {
-		return -ENOTCONN;
+	taskENTER_CRITICAL();
+	conn = chan->conn;
+	state = chan->state;
+	scid = ch->rx.cid;
+	dcid = ch->tx.cid;
+	if (!l2cap_br_attached(conn, chan, scid) ||
+	    (state != BT_L2CAP_CONFIG && state != BT_L2CAP_CONNECTED) ||
+	    dcid < L2CAP_BR_CID_DYN_START) {
+		taskEXIT_CRITICAL();
+		return state == BT_L2CAP_DISCONNECT ? -EALREADY : -ENOTCONN;
 	}
+	bt_conn_ref(conn);
+	taskEXIT_CRITICAL();
 
-	if (chan->state == BT_L2CAP_DISCONNECT) {
-		return -EALREADY;
+	BT_DBG("chan %p scid 0x%04x dcid 0x%04x", chan, scid, dcid);
+	buf = l2cap_br_alloc_sig_for(chan);
+
+	/* RTX or peer teardown can win during allocation, even on failure. */
+	taskENTER_CRITICAL();
+	if (!l2cap_br_attached(conn, chan, scid) || ch->tx.cid != dcid) {
+		err = -ENOTCONN;
+	} else if (chan->state != state) {
+		err = chan->state == BT_L2CAP_DISCONNECT ? -EALREADY : -ENOTCONN;
+	} else if (!buf) {
+		err = -ENOBUFS;
+	} else {
+		err = k_delayed_work_submit(&chan->rtx_work, L2CAP_BR_DISCONN_TIMEOUT);
+		if (!err) {
+			bt_l2cap_chan_set_state(chan, BT_L2CAP_DISCONNECT);
+		}
 	}
-
-	ch = BR_CHAN(chan);
-
-	BT_DBG("chan %p scid 0x%04x dcid 0x%04x", chan, ch->rx.cid,
-	       ch->tx.cid);
-
-	buf = l2cap_br_alloc_sig();
-	if (!buf) {
-		return -ENOBUFS;
+	taskEXIT_CRITICAL();
+	if (err) {
+		if (buf) {
+			net_buf_unref(buf);
+		}
+		bt_conn_unref(conn);
+		return err;
 	}
 
 	hdr = net_buf_add(buf, sizeof(*hdr));
@@ -1259,13 +1317,12 @@ int bt_l2cap_br_chan_disconnect(struct bt_l2cap_chan *chan)
 	hdr->len = sys_cpu_to_le16(sizeof(*req));
 
 	req = net_buf_add(buf, sizeof(*req));
-	req->dcid = sys_cpu_to_le16(ch->tx.cid);
-	req->scid = sys_cpu_to_le16(ch->rx.cid);
+	req->dcid = sys_cpu_to_le16(dcid);
+	req->scid = sys_cpu_to_le16(scid);
 
-	l2cap_br_chan_send_req(ch, buf, L2CAP_BR_DISCONN_TIMEOUT);
-	bt_l2cap_chan_set_state(chan, BT_L2CAP_DISCONNECT);
-
-	return 0;
+	err = bt_l2cap_send_cb(conn, BT_L2CAP_CID_BR_SIG, buf, NULL, NULL);
+	bt_conn_unref(conn);
+	return err;
 }
 
 static int l2cap_br_echo_req(struct bt_l2cap_br *l2cap, uint8_t ident,
@@ -1275,7 +1332,7 @@ static int l2cap_br_echo_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 	struct net_buf *rsp_buf;
 	struct bt_l2cap_sig_hdr *hdr_info;
 
-	rsp_buf = l2cap_br_alloc_sig();
+	rsp_buf = l2cap_br_alloc_sig_for(NULL);
 	if (!rsp_buf) {
 		return -ENOBUFS;
 	}
@@ -1358,11 +1415,19 @@ static int l2cap_br_send_conn_req(struct bt_l2cap_chan *chan)
 	struct bt_l2cap_sig_hdr *hdr;
 	struct bt_l2cap_conn_req *req;
 
-	buf = l2cap_br_alloc_sig();
+	struct bt_conn *conn = chan->conn;
+	uint16_t scid = BR_CHAN(chan)->rx.cid;
+	buf = l2cap_br_alloc_sig_for(chan);
 	if (!buf) {
 		return -ENOBUFS;
 	}
 
+	taskENTER_CRITICAL();
+	if (!l2cap_br_attached(conn, chan, scid) || chan->state != BT_L2CAP_CONNECT) {
+		taskEXIT_CRITICAL();
+		net_buf_unref(buf);
+		return -ENOTCONN;
+	}
 	hdr = net_buf_add(buf, sizeof(*hdr));
 	hdr->code = BT_L2CAP_CONN_REQ;
 	hdr->ident = l2cap_br_get_ident();
@@ -1372,9 +1437,13 @@ static int l2cap_br_send_conn_req(struct bt_l2cap_chan *chan)
 	req->psm = sys_cpu_to_le16(chan->psm);
 	req->scid = sys_cpu_to_le16(BR_CHAN(chan)->rx.cid);
 
-	l2cap_br_chan_send_req(BR_CHAN(chan), buf, L2CAP_BR_CONN_TIMEOUT);
-
-	return 0;
+	int err = k_delayed_work_submit(&chan->rtx_work, L2CAP_BR_CONN_TIMEOUT);
+	taskEXIT_CRITICAL();
+	if (err) {
+		net_buf_unref(buf);
+		return err;
+	}
+	return bt_l2cap_send_cb(conn, BT_L2CAP_CID_BR_SIG, buf, NULL, NULL);
 }
 
 int bt_l2cap_br_chan_connect(struct bt_conn *conn, struct bt_l2cap_chan *chan,
@@ -1516,6 +1585,62 @@ int bt_l2cap_br_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf)
 	bt_l2cap_send(ch->chan.conn, ch->tx.cid, buf);
 
 	return buf->len;
+}
+
+int bt_l2cap_br_try_send(struct bt_l2cap_br_chan *link, const void *data,
+			 size_t len)
+{
+	struct bt_conn *conn;
+	struct net_buf *buf;
+	int err;
+
+	if (!link || !data || !len) {
+		return -EINVAL;
+	}
+	if (len > UINT16_MAX) {
+		return -EMSGSIZE;
+	}
+
+	buf = bt_l2cap_create_pdu_timeout(NULL, 0, K_NO_WAIT);
+	if (!buf) {
+		return -ENOBUFS;
+	}
+	if (len > net_buf_tailroom(buf)) {
+		net_buf_unref(buf);
+		return -EMSGSIZE;
+	}
+	net_buf_add_mem(buf, data, len);
+
+	/* bl_port.c uses portMAX_DELAY for net_buf_put. On the single-core
+	 * M0, reserve one queue slot through enqueue of this unfragmented
+	 * buffer. A NULL callback avoids waiting for a TX context.
+	 */
+	taskENTER_CRITICAL();
+	conn = link->chan.conn;
+	if (!l2cap_br_attached(conn, &link->chan, link->rx.cid) ||
+	    link->chan.state != BT_L2CAP_CONNECTED ||
+	    link->rx.cid < L2CAP_BR_CID_DYN_START ||
+	    link->tx.cid < L2CAP_BR_CID_DYN_START) {
+		err = -ENOTCONN;
+	} else if (len > link->tx.mtu) {
+		err = -EMSGSIZE;
+	} else if (!conn->encrypt || bt_conn_get_security(conn) <
+		   MAX(BT_SECURITY_L2, link->chan.required_sec_level)) {
+		err = -EACCES;
+	} else if (!conn->tx_queue._queue.hdl ||
+		   !uxQueueSpacesAvailable(conn->tx_queue._queue.hdl)) {
+		err = -EAGAIN;
+	} else {
+		/* bt_conn_send_cb consumes the buffer even on failure. */
+		err = bt_l2cap_send_cb(conn, link->tx.cid, buf, NULL, NULL);
+		buf = NULL;
+	}
+	taskEXIT_CRITICAL();
+
+	if (buf) {
+		net_buf_unref(buf);
+	}
+	return err;
 }
 
 static int l2cap_br_recv(struct bt_l2cap_chan *chan, struct net_buf *buf)
@@ -1774,7 +1899,7 @@ int bt_l2cap_br_echo_req(struct bt_conn *conn)
     struct net_buf *rsp_buf;
 	struct bt_l2cap_sig_hdr *hdr_info;
 
-	rsp_buf = l2cap_br_alloc_sig();
+	rsp_buf = l2cap_br_alloc_sig_for(NULL);
 	if (!rsp_buf) {
 		return -ENOBUFS;
 	}
