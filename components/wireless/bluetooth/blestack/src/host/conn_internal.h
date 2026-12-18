@@ -192,6 +192,12 @@ void bt_conn_reset_rx_state(struct bt_conn *conn);
 /* Process incoming data for a connection */
 void bt_conn_recv(struct bt_conn *conn, struct net_buf *buf, u8_t flags);
 
+#ifdef CONFIG_BT_A2DP_SOURCE
+/* Caller holds a critical section and has verified a connected ACL and
+ * a free TX queue slot. Consumes one unfragmented buffer without waiting. */
+u32_t bt_conn_queue_tracked(struct bt_conn *conn, struct net_buf *buf);
+#endif
+
 /* Send data over a connection */
 int bt_conn_send_cb(struct bt_conn *conn, struct net_buf *buf,
 		    bt_conn_tx_cb_t cb, void *user_data);

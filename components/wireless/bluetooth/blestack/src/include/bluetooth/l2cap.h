@@ -384,10 +384,31 @@ int bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf);
  *  @param data Payload to copy; ownership stays with the caller.
  *  @param len Payload bytes, nonzero and within the peer MTU and one TX buffer.
  *
- *  @return 0 if queued (not delivery confirmation), or a negative errno.
+ *  @return 0 if queued, -EAGAIN for pool or queue pressure, otherwise a
+ *  negative errno. Queue admission does not confirm delivery.
  */
 int bt_l2cap_br_try_send(struct bt_l2cap_br_chan *link, const void *data,
 			 size_t len);
+
+#ifdef CONFIG_BT_A2DP_SOURCE
+/** As bt_l2cap_br_try_send(), returning a nonzero ticket on admission.
+ *  Only one tracked SDU at a time. A new admission supersedes the previous
+ *  ticket even across channel changes. Untracked traffic has no effect. */
+int bt_l2cap_br_try_send_tracked(struct bt_l2cap_br_chan *link,
+				 const void *data, size_t len, u32_t *ticket);
+
+/** Returns 0 on HCI acceptance (not RF delivery), -EAGAIN while queued,
+ *  or a different negative errno on failure or a superseded ticket. */
+int bt_l2cap_br_tx_status(u32_t ticket);
+
+/** Called once the live ticket's status leaves -EAGAIN: HCI acceptance,
+ *  a send failure, or -ENOTCONN from connection cleanup. Runs in the HCI
+ *  TX task outside any critical section and must not block. */
+typedef void (*bt_l2cap_br_tx_done_cb_t)(u32_t ticket);
+
+/** Install the tracked SDU completion callback; NULL removes it. */
+void bt_l2cap_br_set_tx_done_cb(bt_l2cap_br_tx_done_cb_t cb);
+#endif
 
 /** @brief Complete receiving L2CAP channel data
  *

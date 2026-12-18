@@ -516,13 +516,9 @@ struct net_buf *bt_l2cap_create_pdu_timeout(struct net_buf_pool *pool,
 int bt_l2cap_send_cb(struct bt_conn *conn, u16_t cid, struct net_buf *buf,
 		     bt_conn_tx_cb_t cb, void *user_data)
 {
-	struct bt_l2cap_hdr *hdr;
-
 	BT_DBG("conn %p cid %u len %zu", conn, cid, net_buf_frags_len(buf));
 
-	hdr = net_buf_push(buf, sizeof(*hdr));
-	hdr->len = sys_cpu_to_le16(buf->len - sizeof(*hdr));
-	hdr->cid = sys_cpu_to_le16(cid);
+	bt_l2cap_push_header(buf, cid);
 
 	return bt_conn_send_cb(conn, buf, cb, user_data);
 }

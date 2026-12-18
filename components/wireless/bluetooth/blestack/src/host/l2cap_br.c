@@ -73,7 +73,7 @@ enum {
 	L2CAP_FLAG_CONN_LCONF_DONE,	/* local config accepted by remote */
 	L2CAP_FLAG_CONN_RCONF_DONE,	/* remote config accepted by local */
 	L2CAP_FLAG_CONN_ACCEPTOR,	/* getting incoming connection req */
-	L2CAP_FLAG_CONN_PENDING,	/* remote sent pending result in rsp */
+	L2CAP_FLAG_CONN_PENDING,	/* outgoing request awaiting security */
 
 	/* Signaling channel flags */
 	L2CAP_FLAG_SIG_INFO_PENDING,	/* retrieving remote l2cap info */
@@ -83,6 +83,7 @@ enum {
 	L2CAP_FLAG_FIXED_CONNECTED,		/* fixed connected */
 
 	L2CAP_FLAG_CONF_MTU_PENDING,	/* MTU in an earlier config fragment */
+	L2CAP_FLAG_CONN_REQ_SENT,	/* awaiting a matching connection response */
 };
 
 static sys_slist_t br_servers;
@@ -230,34 +231,38 @@ static void l2cap_br_rtx_timeout(struct k_work *work)
 	}
 }
 
-static bool l2cap_br_chan_add(struct bt_conn *conn, struct bt_l2cap_chan *chan,
-			      bt_l2cap_chan_destroy_t destroy)
+static bool l2cap_br_chan_add_locked(struct bt_conn *conn, struct bt_l2cap_chan *chan,
+				     bt_l2cap_chan_destroy_t destroy)
 {
-	/* xTimerCreate allocates memory. Initialise before publishing the
-	 * channel, then select the CID and append as one operation.
-	 */
-	k_delayed_work_init(&chan->rtx_work, l2cap_br_rtx_timeout);
-	taskENTER_CRITICAL();
 	if (conn->state != BT_CONN_CONNECTED ||
 	    !l2cap_br_chan_alloc_cid(conn, chan)) {
-		taskEXIT_CRITICAL();
-		k_delayed_work_del_timer(&chan->rtx_work);
 		return false;
 	}
 	bt_l2cap_chan_add(conn, chan, destroy);
-	taskEXIT_CRITICAL();
-
 	return true;
 }
 
-static struct net_buf *l2cap_br_alloc_sig_for(const struct bt_l2cap_chan *chan)
+static bool l2cap_br_chan_add(struct bt_conn *conn, struct bt_l2cap_chan *chan,
+			      bt_l2cap_chan_destroy_t destroy)
+{
+	/* xTimerCreate allocates memory; initialise before taking the lock. */
+	k_delayed_work_init(&chan->rtx_work, l2cap_br_rtx_timeout);
+	taskENTER_CRITICAL();
+	bool added = l2cap_br_chan_add_locked(conn, chan, destroy);
+	taskEXIT_CRITICAL();
+	if (!added) {
+		k_delayed_work_del_timer(&chan->rtx_work);
+	}
+	return added;
+}
+
+static struct net_buf *l2cap_br_alloc_sig(bool optional)
 {
 	struct net_buf *buf;
 
 	/* Optional probes may fail locally but must never block media or be
 	 * mistaken for missing HCI data. Check before any wait for the pool.
 	 */
-	bool optional = chan && atomic_test_bit(chan->status, BT_L2CAP_STATUS_OPTIONAL);
 	buf = bt_l2cap_create_pdu_timeout(&br_sig_pool, 0,
 					  optional ? K_NO_WAIT : L2CAP_BR_SIG_ALLOC_TIMEOUT);
 #if defined(BFLB_BLE) && !defined(CONFIG_BT_HOST_HCI_TL)
@@ -266,6 +271,11 @@ static struct net_buf *l2cap_br_alloc_sig_for(const struct bt_l2cap_chan *chan)
 	}
 #endif
 	return buf;
+}
+
+static struct net_buf *l2cap_br_alloc_sig_for(const struct bt_l2cap_chan *chan)
+{
+	return l2cap_br_alloc_sig(chan && atomic_test_bit(chan->status, BT_L2CAP_STATUS_OPTIONAL));
 }
 
 static uint8_t l2cap_br_get_ident(void)
@@ -636,83 +646,27 @@ enum l2cap_br_conn_security_result {
 	L2CAP_CONN_SECURITY_PENDING
 };
 
-/*
- * Security helper against channel connection.
- * Returns L2CAP_CONN_SECURITY_PASSED if:
- * - existing security on link is applicable for requested PSM in connection,
- * - legacy (non SSP) devices connecting with low security requirements,
- * Returns L2CAP_CONN_SECURITY_PENDING if:
- * - channel connection process is on hold since there were valid security
- *   conditions triggering authentication indirectly in subcall.
- * Returns L2CAP_CONN_SECURITY_REJECT if:
- * - bt_conn_set_security API returns < 0.
- */
+static bt_security_t l2cap_br_required_security(struct bt_conn *conn, bt_security_t level)
+{
+	/* GAP Security Mode 4 requires encryption for non-SDP services on SSP peers. */
+	return level == BT_SECURITY_L1 && BT_FEAT_HOST_SSP(conn->br.features) ?
+		BT_SECURITY_L2 : level;
+}
 
 static enum l2cap_br_conn_security_result
-l2cap_br_conn_security(struct bt_l2cap_chan *chan, const uint16_t psm)
+l2cap_br_conn_security(struct bt_conn *conn, bt_security_t level)
 {
-	int check;
-
-	/* For SDP PSM there's no need to change existing security on link */
-	if (chan->required_sec_level == BT_SECURITY_L0) {
+	/* SDP at L0 and legacy peers at L1 need no link key. */
+	if (level < BT_SECURITY_L2) {
 		return L2CAP_CONN_SECURITY_PASSED;
 	}
 
-	/*
-	 * No link key needed for legacy devices (pre 2.1) and when low security
-	 * level is required.
-	 */
-	if (chan->required_sec_level == BT_SECURITY_L1 &&
-	    !BT_FEAT_HOST_SSP(chan->conn->br.features)) {
-		return L2CAP_CONN_SECURITY_PASSED;
+	/* The HCI command can sleep past channel teardown. Only use the pinned ACL. */
+	if (bt_conn_set_security(conn, level)) {
+		return L2CAP_CONN_SECURITY_REJECT;
 	}
-
-	switch (chan->required_sec_level) {
-	case BT_SECURITY_L4:
-	case BT_SECURITY_L3:
-	case BT_SECURITY_L2:
-		break;
-	default:
-		/*
-		 * For non SDP PSM connections GAP's Security Mode 4 requires at
-		 * least unauthenticated link key and enabled encryption if
-		 * remote supports SSP before any L2CAP CoC traffic. So preset
-		 * local to MEDIUM security to trigger it if needed.
-		 */
-		if (BT_FEAT_HOST_SSP(chan->conn->br.features)) {
-			chan->required_sec_level = BT_SECURITY_L2;
-		}
-		break;
-	}
-
-	check = bt_conn_set_security(chan->conn, chan->required_sec_level);
-
-	/*
-	 * Check case when on existing connection security level already covers
-	 * channel (service) security requirements against link security and
-	 * bt_conn_set_security API returns 0 what implies also there was no
-	 * need to trigger authentication.
-	 */
-	if (check == 0 &&
-	    chan->conn->sec_level >= chan->required_sec_level) {
-		return L2CAP_CONN_SECURITY_PASSED;
-	}
-
-	/*
-	 * If 'check' still holds 0, it means local host just sent HCI
-	 * authentication command to start procedure to increase link security
-	 * since service/profile requires that.
-	 */
-	if (check == 0) {
-		return L2CAP_CONN_SECURITY_PENDING;
-	};
-
-	/*
-	 * For any other values in 'check' it means there was internal
-	 * validation condition forbidding to start authentication at this
-	 * moment.
-	 */
-	return L2CAP_CONN_SECURITY_REJECT;
+	return conn->sec_level >= level ? L2CAP_CONN_SECURITY_PASSED :
+		L2CAP_CONN_SECURITY_PENDING;
 }
 
 static int l2cap_br_send_conn_rsp(struct bt_conn *conn, uint16_t scid,
@@ -826,7 +780,7 @@ static void l2cap_br_conn_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 		goto no_chan;
 	}
 
-	chan->required_sec_level = server->sec_level;
+	chan->required_sec_level = l2cap_br_required_security(conn, server->sec_level);
 
 	if (!l2cap_br_chan_add(conn, chan, l2cap_br_chan_destroy)) {
 		result = BT_L2CAP_BR_ERR_NO_RESOURCES;
@@ -841,7 +795,7 @@ static void l2cap_br_conn_req(struct bt_l2cap_br *l2cap, uint8_t ident,
 	BR_CHAN(chan)->rx.mtu = MIN(BR_CHAN(chan)->rx.mtu,
 				    CONFIG_BT_L2CAP_RX_MTU);
 
-	switch (l2cap_br_conn_security(chan, psm)) {
+	switch (l2cap_br_conn_security(conn, chan->required_sec_level)) {
 	case L2CAP_CONN_SECURITY_PENDING:
 		result = BT_L2CAP_BR_PENDING;
 		/* TODO: auth timeout */
@@ -1409,41 +1363,104 @@ static const struct bt_l2cap_chan_ops avctp_initiator_ops = {
 };
 #endif
 
-static int l2cap_br_send_conn_req(struct bt_l2cap_chan *chan)
+/* Both the command waiter and HCI event handler hold a reference to conn. */
+static int l2cap_br_send_conn_req(struct bt_conn *conn, struct bt_l2cap_chan *chan,
+				  uint16_t scid, uint8_t id,
+				  enum l2cap_br_conn_security_result security)
 {
-	struct net_buf *buf;
+	struct net_buf *buf = NULL;
 	struct bt_l2cap_sig_hdr *hdr;
 	struct bt_l2cap_conn_req *req;
-
-	struct bt_conn *conn = chan->conn;
-	uint16_t scid = BR_CHAN(chan)->rx.cid;
-	buf = l2cap_br_alloc_sig_for(chan);
-	if (!buf) {
-		return -ENOBUFS;
-	}
+	bool optional;
+	int err;
 
 	taskENTER_CRITICAL();
-	if (!l2cap_br_attached(conn, chan, scid) || chan->state != BT_L2CAP_CONNECT) {
+	if (!l2cap_br_attached(conn, chan, scid)) {
 		taskEXIT_CRITICAL();
-		net_buf_unref(buf);
 		return -ENOTCONN;
+	}
+	/* Encryption may complete before the command waiter resumes. Claim
+	 * the request once, before either path can wait for a buffer.
+	 */
+	if (chan->state != BT_L2CAP_CONNECT || chan->ident != id ||
+	    !atomic_test_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_PENDING)) {
+		taskEXIT_CRITICAL();
+		return 0;
+	}
+	if (security == L2CAP_CONN_SECURITY_PENDING) {
+		/* Bound the wait for encryption even if no HCI event arrives.
+		 * The actual connection request restarts this timer.
+		 */
+		err = k_delayed_work_submit(&chan->rtx_work, L2CAP_BR_CONN_TIMEOUT);
+		if (err) {
+			goto fail;
+		}
+		taskEXIT_CRITICAL();
+		return 0;
+	}
+	atomic_clear_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_PENDING);
+	if (security == L2CAP_CONN_SECURITY_REJECT) {
+		err = -EIO;
+		goto fail;
+	}
+	optional = atomic_test_bit(chan->status, BT_L2CAP_STATUS_OPTIONAL);
+	taskEXIT_CRITICAL();
+
+	buf = l2cap_br_alloc_sig(optional);
+	taskENTER_CRITICAL();
+	if (!l2cap_br_attached(conn, chan, scid) || chan->state != BT_L2CAP_CONNECT ||
+	    chan->ident != id ||
+	    atomic_test_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_ACCEPTOR)) {
+		taskEXIT_CRITICAL();
+		if (buf) {
+			net_buf_unref(buf);
+		}
+		return -ENOTCONN;
+	}
+	if (!buf) {
+		err = -ENOBUFS;
+		goto fail;
+	}
+	if (chan->required_sec_level >= BT_SECURITY_L2 &&
+	    (!conn->encrypt || conn->sec_level < chan->required_sec_level)) {
+		err = -EACCES;
+		goto fail;
+	}
+	/* Reserve one queue slot through enqueue on M0. The request is one
+	 * unfragmented buffer and a NULL callback needs no TX context.
+	 */
+	if (!conn->tx_queue._queue.hdl || !uxQueueSpacesAvailable(conn->tx_queue._queue.hdl)) {
+		err = -EAGAIN;
+		goto fail;
 	}
 	hdr = net_buf_add(buf, sizeof(*hdr));
 	hdr->code = BT_L2CAP_CONN_REQ;
-	hdr->ident = l2cap_br_get_ident();
+	hdr->ident = id;
 	hdr->len = sys_cpu_to_le16(sizeof(*req));
 
 	req = net_buf_add(buf, sizeof(*req));
 	req->psm = sys_cpu_to_le16(chan->psm);
-	req->scid = sys_cpu_to_le16(BR_CHAN(chan)->rx.cid);
+	req->scid = sys_cpu_to_le16(scid);
 
-	int err = k_delayed_work_submit(&chan->rtx_work, L2CAP_BR_CONN_TIMEOUT);
-	taskEXIT_CRITICAL();
-	if (err) {
-		net_buf_unref(buf);
-		return err;
+	err = k_delayed_work_submit(&chan->rtx_work, L2CAP_BR_CONN_TIMEOUT);
+	if (!err) {
+		atomic_set_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_REQ_SENT);
+		err = bt_l2cap_send_cb(conn, BT_L2CAP_CID_BR_SIG, buf, NULL, NULL);
+		buf = NULL; /* Consumed even on send failure. */
 	}
-	return bt_l2cap_send_cb(conn, BT_L2CAP_CID_BR_SIG, buf, NULL, NULL);
+	if (!err) {
+		taskEXIT_CRITICAL();
+		return 0;
+	}
+fail:
+	/* Remove only the validated attempt. Run disconnected callbacks unlocked. */
+	bt_l2cap_chan_remove(conn, chan);
+	taskEXIT_CRITICAL();
+	if (buf) {
+		net_buf_unref(buf);
+	}
+	bt_l2cap_chan_del(chan);
+	return err;
 }
 
 int bt_l2cap_br_chan_connect(struct bt_conn *conn, struct bt_l2cap_chan *chan,
@@ -1485,8 +1502,15 @@ int bt_l2cap_br_chan_connect(struct bt_conn *conn, struct bt_l2cap_chan *chan,
 		return -EBUSY;
 	}
 
-	if (!l2cap_br_chan_add(conn, chan, l2cap_br_chan_destroy)) {
-		return -ENOMEM;
+	bt_conn_ref(conn);
+	k_delayed_work_init(&chan->rtx_work, l2cap_br_rtx_timeout);
+	taskENTER_CRITICAL();
+	if (!l2cap_br_chan_add_locked(conn, chan, l2cap_br_chan_destroy)) {
+		err = conn->state == BT_CONN_CONNECTED ? -ENOMEM : -ENOTCONN;
+		taskEXIT_CRITICAL();
+		k_delayed_work_del_timer(&chan->rtx_work);
+		bt_conn_unref(conn);
+		return err;
 	}
 
 #if defined(CONFIG_BT_AVRCP)
@@ -1495,29 +1519,20 @@ int bt_l2cap_br_chan_connect(struct bt_conn *conn, struct bt_l2cap_chan *chan,
 		chan->ops = &avctp_initiator_ops;
 	}
 #endif
+	/* Publish a complete attempt before encryption or ACL teardown can run. */
+	uint16_t scid = BR_CHAN(chan)->rx.cid;
+	uint8_t id = l2cap_br_get_ident();
+	bt_security_t level = l2cap_br_required_security(conn, chan->required_sec_level);
+	chan->required_sec_level = level;
+	chan->ident = id;
 	chan->psm = psm;
 	bt_l2cap_chan_set_state(chan, BT_L2CAP_CONNECT);
 	atomic_set_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_PENDING);
+	taskEXIT_CRITICAL();
 
-	switch (l2cap_br_conn_security(chan, psm)) {
-	case L2CAP_CONN_SECURITY_PENDING:
-		/*
-		 * Authentication was triggered, wait with sending request on
-		 * connection security changed callback context.
-		 */
-		 return 0;
-	case L2CAP_CONN_SECURITY_PASSED:
-		break;
-	case L2CAP_CONN_SECURITY_REJECT:
-	default:
-		l2cap_br_chan_cleanup(chan);
-		return -EIO;
-	}
-
-	err = l2cap_br_send_conn_req(chan);
-	if (err) {
-		l2cap_br_chan_cleanup(chan);
-	}
+	enum l2cap_br_conn_security_result security = l2cap_br_conn_security(conn, level);
+	err = l2cap_br_send_conn_req(conn, chan, scid, id, security);
+	bt_conn_unref(conn);
 	return err;
 }
 
@@ -1547,20 +1562,18 @@ static void l2cap_br_conn_rsp(struct bt_l2cap_br *l2cap, uint8_t ident,
 		return;
 	}
 
-	/* Release RTX work since got the response */
-	k_delayed_work_cancel(&chan->rtx_work);
-
-	if (chan->state != BT_L2CAP_CONNECT) {
-		BT_DBG("Invalid channel %p state %s", chan,
-		       bt_l2cap_chan_state_str(chan->state));
+	/* A delayed response for a reused SCID must not cancel another RTX. */
+	if (chan->state != BT_L2CAP_CONNECT || chan->ident != ident ||
+	    !atomic_test_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_REQ_SENT)) {
 		return;
 	}
+	k_delayed_work_cancel(&chan->rtx_work);
 
 	switch (result) {
 	case BT_L2CAP_BR_SUCCESS:
 		chan->ident = 0U;
 		BR_CHAN(chan)->tx.cid = dcid;
-		atomic_clear_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_PENDING);
+		atomic_clear_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_REQ_SENT);
 		if (l2cap_br_conf(chan)) {
 			l2cap_br_chan_cleanup(chan);
 		}
@@ -1587,8 +1600,8 @@ int bt_l2cap_br_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf)
 	return buf->len;
 }
 
-int bt_l2cap_br_try_send(struct bt_l2cap_br_chan *link, const void *data,
-			 size_t len)
+static int l2cap_br_try_send(struct bt_l2cap_br_chan *link, const void *data,
+			     size_t len, u32_t *ticket)
 {
 	struct bt_conn *conn;
 	struct net_buf *buf;
@@ -1603,7 +1616,8 @@ int bt_l2cap_br_try_send(struct bt_l2cap_br_chan *link, const void *data,
 
 	buf = bt_l2cap_create_pdu_timeout(NULL, 0, K_NO_WAIT);
 	if (!buf) {
-		return -ENOBUFS;
+		/* EAGAIN is shared by bt_errno.h and newlib; ENOBUFS is not. */
+		return -EAGAIN;
 	}
 	if (len > net_buf_tailroom(buf)) {
 		net_buf_unref(buf);
@@ -1630,6 +1644,13 @@ int bt_l2cap_br_try_send(struct bt_l2cap_br_chan *link, const void *data,
 	} else if (!conn->tx_queue._queue.hdl ||
 		   !uxQueueSpacesAvailable(conn->tx_queue._queue.hdl)) {
 		err = -EAGAIN;
+#ifdef CONFIG_BT_A2DP_SOURCE
+	} else if (ticket) {
+		bt_l2cap_push_header(buf, link->tx.cid);
+		*ticket = bt_conn_queue_tracked(conn, buf);
+		buf = NULL;
+		err = 0;
+#endif
 	} else {
 		/* bt_conn_send_cb consumes the buffer even on failure. */
 		err = bt_l2cap_send_cb(conn, link->tx.cid, buf, NULL, NULL);
@@ -1642,6 +1663,20 @@ int bt_l2cap_br_try_send(struct bt_l2cap_br_chan *link, const void *data,
 	}
 	return err;
 }
+
+int bt_l2cap_br_try_send(struct bt_l2cap_br_chan *link, const void *data,
+			 size_t len)
+{
+	return l2cap_br_try_send(link, data, len, NULL);
+}
+
+#ifdef CONFIG_BT_A2DP_SOURCE
+int bt_l2cap_br_try_send_tracked(struct bt_l2cap_br_chan *link,
+				 const void *data, size_t len, u32_t *ticket)
+{
+	return ticket ? l2cap_br_try_send(link, data, len, ticket) : -EINVAL;
+}
+#endif
 
 static int l2cap_br_recv(struct bt_l2cap_chan *chan, struct net_buf *buf)
 {
@@ -1723,32 +1758,36 @@ static int l2cap_br_recv(struct bt_l2cap_chan *chan, struct net_buf *buf)
 	return 0;
 }
 
-static int l2cap_br_conn_pend(struct bt_l2cap_chan *chan, uint8_t status)
+static int l2cap_br_conn_pend(struct bt_conn *conn, struct bt_l2cap_chan *chan,
+			      uint8_t status)
 {
-	if (chan->state != BT_L2CAP_CONNECT) {
+	taskENTER_CRITICAL();
+	uint16_t scid = BR_CHAN(chan)->rx.cid;
+	if (!l2cap_br_attached(conn, chan, scid)) {
+		taskEXIT_CRITICAL();
+		return -ENOTCONN;
+	}
+	if (chan->state != BT_L2CAP_CONNECT || (!status && !conn->encrypt)) {
+		taskEXIT_CRITICAL();
 		return 0;
 	}
+	uint8_t id = chan->ident;
+	bool acceptor = atomic_test_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_ACCEPTOR);
+	taskEXIT_CRITICAL();
 
-	BT_DBG("chan %p status 0x%02x encr 0x%02x", chan, status,
-	       chan->conn->encrypt);
-
-	if (!status && !chan->conn->encrypt) {
-		return 0;
-	}
-
-	if (atomic_test_bit(BR_CHAN(chan)->flags, L2CAP_FLAG_CONN_ACCEPTOR)) {
+	if (acceptor) {
 		uint16_t result = status ? BT_L2CAP_BR_ERR_SEC_BLOCK :
 					   BT_L2CAP_BR_SUCCESS;
 
-		return l2cap_br_conn_req_reply(chan, result);
+		int err = l2cap_br_conn_req_reply(chan, result);
+		if (err) {
+			l2cap_br_chan_cleanup(chan);
+		}
+		return err;
 	}
 
-	if (!atomic_test_and_clear_bit(BR_CHAN(chan)->flags,
-				       L2CAP_FLAG_CONN_PENDING)) {
-		return 0;
-	}
-
-	return status ? -EIO : l2cap_br_send_conn_req(chan);
+	return l2cap_br_send_conn_req(conn, chan, scid, id,
+		status ? L2CAP_CONN_SECURITY_REJECT : L2CAP_CONN_SECURITY_PASSED);
 }
 
 void l2cap_br_encrypt_change(struct bt_conn *conn, uint8_t hci_status)
@@ -1756,8 +1795,7 @@ void l2cap_br_encrypt_change(struct bt_conn *conn, uint8_t hci_status)
 	struct bt_l2cap_chan *chan, *next;
 
 	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&conn->channels, chan, next, node) {
-		if (l2cap_br_conn_pend(chan, hci_status)) {
-			l2cap_br_chan_cleanup(chan);
+		if (l2cap_br_conn_pend(conn, chan, hci_status)) {
 			continue;
 		}
 

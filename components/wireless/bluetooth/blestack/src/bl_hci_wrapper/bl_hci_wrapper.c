@@ -57,28 +57,6 @@ __attribute__((weak)) void bl_hci_command_complete(uint16_t opcode, const uint8_
     (void)bytes;
 }
 
-#ifdef CONFIG_BT_A2DP_SOURCE
-static uint32_t sbc_packets;
-
-uint32_t bl_hci_get_sbc_packets(void)
-{
-    return __atomic_load_n(&sbc_packets, __ATOMIC_RELAXED);
-}
-
-/* libbtprofile.a sends RTP v2 payload type 96, a one-byte A2DP SBC media
- * header and the SBC syncword. Only count the first ACL fragment. */
-static bool is_sbc_packet(const bl_hci_acl_data_tx *acl)
-{
-    const unsigned int l2cap_header_bytes = 4;
-    const unsigned int rtp_header_bytes = 12;
-    if (!acl->buffer || (acl->pb_bc_flag & 3U) == BT_ACL_CONT || acl->len < l2cap_header_bytes + rtp_header_bytes + 2U) {
-        return false;
-    }
-    const uint8_t *rtp = acl->buffer + l2cap_header_bytes;
-    return rtp[0] == 0x80 && rtp[1] == 96 && rtp[rtp_header_bytes + 1] == 0x9c;
-}
-#endif
-
 int bl_onchiphci_send_2_controller(struct net_buf *buf)
 {
     uint16_t opcode;
@@ -154,17 +132,7 @@ int bl_onchiphci_send_2_controller(struct net_buf *buf)
             return -EINVAL;
     }
 
-#ifdef CONFIG_BT_A2DP_SOURCE
-    /* Inspect the payload before handing ownership to the controller. */
-    bool media = pkt_type == BT_HCI_ACL_DATA && is_sbc_packet(&pkt.p.acl_data);
-#endif
-    int result = bt_onchiphci_send(pkt_type, dest_id, &pkt);
-#ifdef CONFIG_BT_A2DP_SOURCE
-    if (!result && media) {
-        __atomic_fetch_add(&sbc_packets, 1U, __ATOMIC_RELAXED);
-    }
-#endif
-    return result;
+    return bt_onchiphci_send(pkt_type, dest_id, &pkt);
 }
 
 static void drop_rx(struct net_buf *buf, bool discardable)

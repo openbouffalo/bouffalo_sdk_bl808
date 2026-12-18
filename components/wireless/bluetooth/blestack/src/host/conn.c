@@ -41,7 +41,12 @@ extern struct k_sem g_poll_sem;
 #endif
 struct tx_meta {
 	struct bt_conn_tx *tx;
+#ifdef CONFIG_BT_A2DP_SOURCE
+	u32_t ticket;
+#endif
 };
+BUILD_ASSERT_MSG(sizeof(struct tx_meta) <= CONFIG_NET_BUF_USER_DATA_SIZE,
+		 "ACL TX metadata must fit the existing net_buf ABI");
 
 #define tx_data(buf) ((struct tx_meta *)net_buf_user_data(buf))
 
@@ -1642,10 +1647,76 @@ static struct bt_conn_tx *conn_tx_alloc(void)
 	return k_fifo_get(&free_tx, K_FOREVER);
 }
 
+static void enqueue_tx(struct bt_conn *conn, struct net_buf *buf,
+		       struct bt_conn_tx *tx, u32_t ticket)
+{
+	tx_data(buf)->tx = tx;
+#ifdef CONFIG_BT_A2DP_SOURCE
+	tx_data(buf)->ticket = ticket;
+#else
+	(void)ticket;
+#endif
+	net_buf_put(&conn->tx_queue, buf);
+#if defined(BFLB_BLE)
+	k_sem_give(&g_poll_sem);
+#endif
+}
+
+#ifdef CONFIG_BT_A2DP_SOURCE
+/* One tracked SDU across all epochs. Never borrow a channel or PCM pointer
+ * from the sender: a queued SDU can outlive both the stream and its ACL.
+ */
+static u32_t tracked_ticket;
+static int tracked_status;
+static bt_l2cap_br_tx_done_cb_t tracked_done_cb;
+
+void bt_l2cap_br_set_tx_done_cb(bt_l2cap_br_tx_done_cb_t cb)
+{
+	taskENTER_CRITICAL();
+	tracked_done_cb = cb;
+	taskEXIT_CRITICAL();
+}
+
+u32_t bt_conn_queue_tracked(struct bt_conn *conn, struct net_buf *buf)
+{
+	/* L2CAP holds the queue reservation through publication on M0. */
+	if (!++tracked_ticket) {
+		++tracked_ticket;
+	}
+	tracked_status = -EAGAIN;
+	enqueue_tx(conn, buf, NULL, tracked_ticket);
+	return tracked_ticket;
+}
+
+/* Runs in the HCI TX task, from bt_conn_process_tx() or conn_cleanup(). */
+static void finish_tracked_tx(u32_t ticket, int status)
+{
+	taskENTER_CRITICAL();
+	const bool live = ticket == tracked_ticket;
+	if (live) {
+		tracked_status = status;
+	}
+	const bt_l2cap_br_tx_done_cb_t cb = tracked_done_cb;
+	taskEXIT_CRITICAL();
+	/* Outside the critical section: the callback may wake a task. */
+	if (live && cb) {
+		cb(ticket);
+	}
+}
+
+int bt_l2cap_br_tx_status(u32_t ticket)
+{
+	taskENTER_CRITICAL();
+	int status = ticket && ticket == tracked_ticket ? tracked_status : -EINVAL;
+	taskEXIT_CRITICAL();
+	return status;
+}
+#endif
+
 int bt_conn_send_cb(struct bt_conn *conn, struct net_buf *buf,
 		    bt_conn_tx_cb_t cb, void *user_data)
 {
-	struct bt_conn_tx *tx;
+	struct bt_conn_tx *tx = NULL;
 
 	BT_DBG("conn handle %u buf len %u cb %p user_data %p", conn->handle,
 	       buf->len, cb, user_data);
@@ -1675,16 +1746,9 @@ int bt_conn_send_cb(struct bt_conn *conn, struct net_buf *buf,
 		tx->cb = cb;
 		tx->user_data = user_data;
 		tx->pending_no_cb = 0U;
-
-		tx_data(buf)->tx = tx;
-	} else {
-		tx_data(buf)->tx = NULL;
 	}
 
-	net_buf_put(&conn->tx_queue, buf);
-#if defined(BFLB_BLE)
-    k_sem_give(&g_poll_sem);
-#endif
+	enqueue_tx(conn, buf, tx, 0);
 	return 0;
 }
 
@@ -1851,6 +1915,11 @@ static void conn_cleanup(struct bt_conn *conn)
 
 	/* Give back any allocated buffers */
 	while ((buf = net_buf_get(&conn->tx_queue, K_NO_WAIT))) {
+#ifdef CONFIG_BT_A2DP_SOURCE
+		if (tx_data(buf)->ticket) {
+			finish_tracked_tx(tx_data(buf)->ticket, -ENOTCONN);
+		}
+#endif
 		if (tx_data(buf)->tx) {
 			tx_free(tx_data(buf)->tx);
 		}
@@ -1945,7 +2014,19 @@ void bt_conn_process_tx(struct bt_conn *conn)
 	/* Get next ACL packet for connection */
 	buf = net_buf_get(&conn->tx_queue, K_NO_WAIT);
 	BT_ASSERT(buf);
-	if (!send_buf(conn, buf)) {
+#ifdef CONFIG_BT_A2DP_SOURCE
+	/* bt_buf_set_type overwrites TX metadata and the driver releases buf
+	 * on success. Capture the ticket before sending the first fragment.
+	 */
+	u32_t ticket = tx_data(buf)->ticket;
+#endif
+	bool accepted = send_buf(conn, buf);
+#ifdef CONFIG_BT_A2DP_SOURCE
+	if (ticket) {
+		finish_tracked_tx(ticket, accepted ? 0 : -EIO);
+	}
+#endif
+	if (!accepted) {
 		net_buf_unref(buf);
 	}
 }

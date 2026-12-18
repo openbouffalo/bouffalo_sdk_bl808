@@ -8,6 +8,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <misc/byteorder.h>
 #include <l2cap.h>
 
 enum l2cap_conn_list_action {
@@ -278,6 +279,13 @@ struct net_buf *bt_l2cap_create_pdu_timeout(struct net_buf_pool *pool,
 
 /* Prepare a L2CAP Response PDU to be sent over a connection */
 struct net_buf *bt_l2cap_create_rsp(struct net_buf *buf, size_t reserve);
+
+static inline void bt_l2cap_push_header(struct net_buf *buf, u16_t cid)
+{
+	struct bt_l2cap_hdr *hdr = net_buf_push(buf, sizeof(*hdr));
+	hdr->len = sys_cpu_to_le16(buf->len - sizeof(*hdr));
+	hdr->cid = sys_cpu_to_le16(cid);
+}
 
 /* Send L2CAP PDU over a connection
  *
