@@ -123,8 +123,18 @@ static void bl808_dbi_soc_init(uint8_t dbi_mode)
 static struct bflb_dma_channel_lli_pool_s dma_tx_llipool[LCD_DBI_DMA_LLI_NUM];
 static struct bflb_dma_channel_lli_transfer_s dma_tx_transfers[1];
 
-static volatile bool dbi_async_flag = false;
-static volatile bool dbi_async_cycle_fill_flag = false;
+enum dbi_transfer { DBI_IDLE, DBI_PIXELS, DBI_FILL };
+static volatile enum dbi_transfer transfer = DBI_IDLE;
+/* DMA repeats this word until transfer completion, after the caller returns. */
+static uint32_t dma_fill_pixel;
+
+static void dbi_release_transfer(void)
+{
+    if (transfer == DBI_FILL) {
+        bflb_dma_feature_control(dbi_dma_hd, DMA_CMD_SET_SRCADDR_INCREMENT, true);
+    }
+    transfer = DBI_IDLE;
+}
 
 #if defined(BL808)
 static void dbi_stop_pixel_transfer(void)
@@ -147,17 +157,10 @@ static void dbi_tc_callback(int irq, void *arg)
     bflb_dbi_tcint_mask(dbi_hd, true);
 #endif
 
-    if (dbi_async_flag == false && dbi_async_cycle_fill_flag == false) {
+    if (transfer == DBI_IDLE) {
         return;
     }
-
-    if (dbi_async_cycle_fill_flag == true) {
-        /* enable dma addr increment */
-        bflb_dma_feature_control(dbi_dma_hd, DMA_CMD_SET_SRCADDR_INCREMENT, true);
-    }
-
-    dbi_async_flag = false;
-    dbi_async_cycle_fill_flag = false;
+    dbi_release_transfer();
 
     /* async callback */
     if (dbi_async_callback_en_flag && dbi_async_callback != NULL) {
@@ -289,11 +292,7 @@ int lcd_dbi_ex_qspi_addr_cfg(uint8_t addr_byte_size, uint32_t addr_val)
 
 int lcd_dbi_is_busy(void)
 {
-    if (dbi_async_flag || dbi_async_cycle_fill_flag) {
-        return 1;
-    } else {
-        return 0;
-    }
+    return transfer != DBI_IDLE;
 }
 
 int lcd_dbi_transmit_cmd_para(uint8_t cmd, uint8_t *para, size_t para_num)
@@ -312,11 +311,11 @@ int lcd_dbi_transmit_cmd_pixel_sync(uint8_t cmd, uint32_t *pixel, size_t pixel_n
 bool lcd_dbi_poll_pixel_completion(void)
 {
     const uintptr_t flags = bflb_irq_save();
-    if (dbi_async_flag && (bflb_dbi_get_intstatus(dbi_hd) & DBI_INTSTS_TC)) {
+    if (transfer != DBI_IDLE && (bflb_dbi_get_intstatus(dbi_hd) & DBI_INTSTS_TC)) {
         dbi_stop_pixel_transfer();
-        dbi_async_flag = false;
+        dbi_release_transfer();
     }
-    const bool complete = !dbi_async_flag;
+    const bool complete = transfer == DBI_IDLE;
     bflb_irq_restore(flags);
     return complete;
 }
@@ -327,16 +326,37 @@ void lcd_dbi_abort_pixel_transfer(void)
     dbi_stop_pixel_transfer();
     bflb_dma_channel_stop(dbi_dma_hd);
     bflb_dbi_feature_control(dbi_hd, DBI_CMD_CLEAR_TX_FIFO, 0);
-    dbi_async_flag = false;
+    dbi_release_transfer();
     bflb_irq_restore(flags);
 }
 #endif
 
-int lcd_dbi_transmit_cmd_pixel_async(uint8_t cmd, uint32_t *pixel, size_t pixel_num)
+/* A NULL pixel buffer selects a fixed-source fill. The two public APIs share
+ * the DMA channel, descriptor pool and BL808 FIFO priming sequence. */
+static int dbi_transmit_pixels(uint8_t cmd, uint32_t *pixel, size_t pixel_num, uint32_t fill_value)
 {
-    const uint32_t data_size = bflb_dbi_feature_control(dbi_hd, DBI_CMD_GET_SIZE_OF_PIXEL_CNT, pixel_num);
-    if (data_size == 0 || data_size > DBI_DBI_DATA_SIZE_MAX || ((uintptr_t)pixel % sizeof(*pixel)) != 0) {
+    if (!pixel_num || pixel_num > DBI_DBI_DATA_SIZE_MAX / 2u || ((uintptr_t)pixel % sizeof(*pixel)) != 0) {
         return -EINVAL;
+    }
+    const uint32_t data_size = bflb_dbi_feature_control(dbi_hd, DBI_CMD_GET_SIZE_OF_PIXEL_CNT, pixel_num);
+    if (!data_size || data_size > DBI_DBI_DATA_SIZE_MAX) {
+        return -EINVAL;
+    }
+
+    const uintptr_t flags = bflb_irq_save();
+    if (transfer != DBI_IDLE) {
+        bflb_irq_restore(flags);
+        return -EBUSY;
+    }
+    transfer = pixel ? DBI_PIXELS : DBI_FILL;
+    bflb_irq_restore(flags);
+
+    size_t clean_bytes = data_size;
+    if (!pixel) {
+        dma_fill_pixel = fill_value;
+        pixel = &dma_fill_pixel;
+        clean_bytes = sizeof(dma_fill_pixel);
+        bflb_dma_feature_control(dbi_dma_hd, DMA_CMD_SET_SRCADDR_INCREMENT, false);
     }
     dma_tx_transfers[0] = (struct bflb_dma_channel_lli_transfer_s){
         .src_addr = (uint32_t)(uintptr_t)pixel,
@@ -344,15 +364,15 @@ int lcd_dbi_transmit_cmd_pixel_async(uint8_t cmd, uint32_t *pixel, size_t pixel_
         .nbytes = data_size,
     };
     if (bflb_dma_channel_lli_reload(dbi_dma_hd, dma_tx_llipool, LCD_DBI_DMA_LLI_NUM, dma_tx_transfers, 1) < 0) {
+        dbi_release_transfer();
         return -EIO;
     }
 
-    bflb_l1c_dcache_clean_range(pixel, data_size);
-    dbi_async_flag = true;
+    bflb_l1c_dcache_clean_range(pixel, clean_bytes);
 
 #if defined(BL808)
     if (!bflb_dbi_pixel_transfer_prepare(dbi_hd, cmd, pixel_num)) {
-        dbi_async_flag = false;
+        dbi_release_transfer();
         return -EINVAL;
     }
     bflb_dbi_link_txdma(dbi_hd, true);
@@ -417,59 +437,17 @@ int lcd_dbi_transmit_cmd_pixel_fill_sync(uint8_t cmd, uint32_t pixel_val, size_t
     return 0;
 }
 
+int lcd_dbi_transmit_cmd_pixel_async(uint8_t cmd, uint32_t *pixel, size_t pixel_num)
+{
+    if (!pixel) {
+        return -EINVAL;
+    }
+    return dbi_transmit_pixels(cmd, pixel, pixel_num, 0);
+}
+
 int lcd_dbi_transmit_cmd_pixel_fill_async(uint8_t cmd, uint32_t pixel_val, size_t pixel_num)
 {
-    uint32_t data_size;
-
-    dbi_async_cycle_fill_flag = true;
-
-    /* get data size */
-    data_size = bflb_dbi_feature_control(dbi_hd, DBI_CMD_GET_SIZE_OF_PIXEL_CNT, pixel_num);
-
-    /* dma cycle fill mode */
-    bflb_dma_feature_control(dbi_dma_hd, DMA_CMD_SET_SRCADDR_INCREMENT, false);
-
-    /* dma transfers cfg */
-    dma_tx_transfers[0].src_addr = (uint32_t)&pixel_val;
-    dma_tx_transfers[0].dst_addr = DMA_ADDR_DBI_TDR;
-    dma_tx_transfers[0].nbytes = data_size;
-    bflb_dma_channel_lli_reload(dbi_dma_hd, dma_tx_llipool, LCD_DBI_DMA_LLI_NUM, dma_tx_transfers, 1);
-
-    /* clean cache */
-    bflb_l1c_dcache_clean_range((void *)&pixel_val, sizeof(pixel_val));
-
-#if defined(BL808)
-    /* Configure cmd/pixel-count/pixel mode and clear the TX FIFO, but don't
-     * trigger the transaction yet -- see lcd_dbi_transmit_cmd_pixel_async()
-     * for why the trigger must come after the DMA channel is running. */
-    bflb_dbi_pixel_transfer_prepare(dbi_hd, cmd, pixel_num);
-
-    /* unmask int */
-    bflb_dbi_tcint_mask(dbi_hd, false);
-
-    /* enabled DMA request for dbi */
-    bflb_dbi_link_txdma(dbi_hd, true);
-
-    /* enable dma so it starts feeding the DBI TX FIFO */
-    bflb_dma_channel_start(dbi_dma_hd);
-
-    /* trigger the transaction last */
-    bflb_dbi_pixel_transfer_start(dbi_hd);
-#else
-    /* trigger dbi data transfer */
-    bflb_dbi_send_cmd_pixel(dbi_hd, cmd, pixel_num, NULL);
-
-    /* unmask int */
-    bflb_dbi_tcint_mask(dbi_hd, false);
-
-    /* enabled DMA request for dbi */
-    bflb_dbi_link_txdma(dbi_hd, true);
-
-    /* enable dma */
-    bflb_dma_channel_start(dbi_dma_hd);
-#endif
-
-    return 0;
+    return dbi_transmit_pixels(cmd, NULL, pixel_num, pixel_val);
 }
 
 #else
