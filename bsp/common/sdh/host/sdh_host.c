@@ -280,29 +280,20 @@ int sdh_set_bus_clock(struct sdh_host_s *host, uint32_t freq, uint32_t *actual_f
     }
 
 #ifdef SDH_STD_V3
-    uint32_t div = (96000000 + freq - 1) / freq;
-
-    if (div > 8) {
-        div = 8;
-    } else if (div == 0) {
-        div = 1;
+    /* GLB divides by at most 8. SD identification requires <= 400 kHz
+     * (SD Physical Layer, fOD), so also divide the 12 MHz source by 30. */
+    const uint32_t pll_hz = 96000000;
+    const uint32_t max_glb_div = 8;
+    uint32_t glb_div = 1 + (pll_hz - 1) / freq;
+    if (glb_div > max_glb_div) {
+        glb_div = max_glb_div;
     }
+    GLB_Set_SDH_CLK(ENABLE, GLB_SDH_CLK_WIFIPLL_96M, glb_div - 1);
+    host->clk_src_hz = pll_hz / glb_div;
+#endif
 
-    actual_freq_hz = 96000000 / div;
-
-    if (actual_freq) {
-        *actual_freq = actual_freq_hz;
-    }
-
-    GLB_Set_SDH_CLK(ENABLE, GLB_SDH_CLK_WIFIPLL_96M, div - 1);
-
-    host->clk_src_hz = actual_freq_hz;
-    host->sdh_div = 1;
-
-    bflb_sdh_feature_control(host->sdh_dev, SDH_CMD_SET_BUS_CLK_DIV, 0);
-
-#elif defined(SDH_STD_V3_SMIH)
-    uint32_t div = (host->clk_src_hz + freq - 1) / freq;
+    /* SD Host Controller v3 Clock Control: bypass or an even divisor. */
+    uint32_t div = 1 + (host->clk_src_hz - 1) / freq;
 
     if (div > 2046) {
         div = 2046;
@@ -312,11 +303,7 @@ int sdh_set_bus_clock(struct sdh_host_s *host, uint32_t freq, uint32_t *actual_f
         div = (div + 1) & (~0x01);
     }
 
-    if (div) {
-        actual_freq_hz = host->clk_src_hz / div;
-    } else {
-        actual_freq_hz = host->clk_src_hz;
-    }
+    actual_freq_hz = host->clk_src_hz / div;
 
     if (actual_freq) {
         *actual_freq = actual_freq_hz;
@@ -324,7 +311,6 @@ int sdh_set_bus_clock(struct sdh_host_s *host, uint32_t freq, uint32_t *actual_f
 
     host->sdh_div = div;
     bflb_sdh_feature_control(host->sdh_dev, SDH_CMD_SET_BUS_CLK_DIV, div - 1);
-#endif
 
     LOG_D("set bus clk, want %dhz, actual %dhz\r\n", freq, actual_freq_hz);
 

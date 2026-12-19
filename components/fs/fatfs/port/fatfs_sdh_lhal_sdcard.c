@@ -53,9 +53,8 @@ int MMC_disk_status()
 
 int MMC_disk_initialize()
 {
-    static bool inited = false;
-
-    if (inited) {
+    /* sdh_sd_deinit clears the host pointer, including on failed retries. */
+    if (sd_card.host != NULL) {
         sdh_sd_deinit(&sd_card);
     }
 
@@ -63,7 +62,6 @@ int MMC_disk_initialize()
         sdh_sd_deinit(&sd_card);
         return -1;
     }
-    inited = true;
 
     return 0;
 }
