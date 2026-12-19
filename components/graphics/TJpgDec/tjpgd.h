@@ -62,7 +62,10 @@ struct JDEC {
 	uint8_t dbit;				/* Number of bits availavble in wreg or reading bit mask */
 	uint8_t scale;				/* Output scaling ratio */
 	uint8_t msx, msy;			/* MCU size in unit of block (width, height) */
-	uint8_t qtid[3];			/* Quantization table ID of each component, Y, Cb, Cr */
+	uint8_t secondary_blocks;	/* Blocks per second and third component (1 or 2) */
+	uint8_t rgb;				/* SOF0 component IDs are R, G, B */
+	uint8_t qtid[3];			/* Quantization table ID per component */
+	uint8_t htid[3];			/* Shared DC/AC Huffman table ID per component */
 	uint8_t ncomp;				/* Number of color components 1:grayscale, 3:color */
 	int16_t dcv[3];				/* Previous DC element of each component */
 	uint16_t nrst;				/* Restart inverval */

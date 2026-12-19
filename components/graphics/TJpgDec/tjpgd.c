@@ -286,7 +286,7 @@ static JRESULT create_huffman_tbl (	/* 0:OK, !0:Failed */
 TJPGDEC_ATTRIBUTE_CODE
 static int huffext (	/* >=0: decoded data, <0: error code */
 	JDEC* jd,			/* Pointer to the decompressor object */
-	unsigned int id,	/* Table ID (0:Y, 1:C) */
+	unsigned int id,	/* Table ID from SOS (0 or 1) */
 	unsigned int cls	/* Table class (0:DC, 1:AC) */
 )
 {
@@ -715,21 +715,23 @@ static JRESULT mcu_load (
 	int32_t *tmp = (int32_t*)jd->workbuf;	/* Block working buffer for de-quantize and IDCT */
 	int d, e;
 	unsigned int blk, nby, i, bc, z, id, cmp;
+	const unsigned int secondary = jd->secondary_blocks;
 	jd_yuv_t *bp;
 	const int32_t *dqf;
 
 
-	nby = jd->msx * jd->msy;	/* Number of Y blocks (1, 2 or 4) */
+	nby = jd->msx * jd->msy;	/* Number of first component blocks (1, 2 or 4) */
 	bp = jd->mcubuf;			/* Pointer to the first block of MCU */
 
-	for (blk = 0; blk < nby + 2; blk++) {	/* Get nby Y blocks and two C blocks */
-		cmp = (blk < nby) ? 0 : blk - nby + 1;	/* Component number 0:Y, 1:Cb, 2:Cr */
+	/* T.81 A.2.3: all blocks of a scan component precede the next component. */
+	for (blk = 0; blk < nby + 2 * secondary; blk++) {
+		cmp = (blk < nby) ? 0 : (blk < nby + secondary ? 1 : 2);
 
 		if (cmp && jd->ncomp != 3) {		/* Clear C blocks if not exist (monochrome image) */
 			for (i = 0; i < 64; bp[i++] = 128) ;
 
 		} else {							/* Load Y/C blocks from input stream */
-			id = cmp ? 1 : 0;						/* Huffman table ID of this component */
+			id = jd->htid[cmp];						/* Huffman table ID of this component */
 
 			/* Extract a DC element from input stream */
 			d = huffext(jd, id, 0);					/* Extract a huffman coded data (bit length) */
@@ -767,7 +769,7 @@ static JRESULT mcu_load (
 				}
 			} while (++z < 64);		/* Next AC element */
 
-			if (JD_FORMAT != 2 || !cmp) {	/* C components may not be processed if in grayscale output */
+			if (JD_FORMAT != 2 || !cmp || jd->rgb) {	/* RGB needs all channels even for grayscale. */
 				if (z == 1 || (JD_USE_SCALE && jd->scale == 3)) {	/* If no AC element or scale ratio is 1/8, IDCT can be ommited and the block is filled with DC value */
 					d = (jd_yuv_t)((*tmp / 256) + 128);
 					if (JD_FASTDECODE >= 1) {
@@ -791,7 +793,7 @@ static JRESULT mcu_load (
 
 
 /*-----------------------------------------------------------------------*/
-/* Output an MCU: Convert YCrCb to RGB and output it in RGB form         */
+/* Output an MCU in the configured pixel format                          */
 /*-----------------------------------------------------------------------*/
 
 TJPGDEC_ATTRIBUTE_CODE
@@ -803,6 +805,8 @@ static JRESULT mcu_output (
 )
 {
 	const int CVACC = (sizeof (int) > 2) ? 1024 : 128;	/* Adaptive accuracy for both 16-/32-bit systems */
+	const unsigned int chroma_stride = 64 * jd->secondary_blocks;
+	const int dc_only = JD_USE_SCALE && jd->scale == 3;
 	unsigned int ix, iy, mx, my, rx, ry;
 	int yy, cb, cr;
 	jd_yuv_t *py, *pc;
@@ -822,13 +826,34 @@ static JRESULT mcu_output (
 	rect.top = y; rect.bottom = y + ry - 1;
 
 
-	if (!JD_USE_SCALE || jd->scale != 3) {	/* Not for 1/8 scaling */
+	if (!dc_only || jd->rgb) {
 		pix = (uint8_t*)jd->workbuf;
 
-		if (JD_FORMAT != 2) {	/* RGB output (build an RGB MCU from Y/C component) */
+		if (jd->rgb) {
+			/* One 8x8 plane per channel. At 1/8 scale only the DC sample is needed. */
+			for (ix = 0; ix < (dc_only ? 1U : 64U); ix++) {
+				int r = BYTECLIP(jd->mcubuf[ix]);
+				int g = BYTECLIP(jd->mcubuf[ix + 64]);
+				int b = BYTECLIP(jd->mcubuf[ix + 128]);
+				if (JD_FORMAT == 2 || JD_YUV444_MODE) {
+					/* JFIF full-range RGB to YCbCr, coefficients in Q16. */
+					*pix++ = (uint8_t)((19595L * r + 38470L * g + 7471L * b + 32768) >> 16);
+					if (JD_FORMAT != 2) {
+						*pix++ = BYTECLIP((128L * 65536 + 32768L * b - 11059L * r - 21709L * g + 32768) >> 16);
+						*pix++ = BYTECLIP((128L * 65536 + 32768L * r - 27439L * g - 5329L * b + 32768) >> 16);
+					}
+				} else {
+					*pix++ = (uint8_t)r;
+					*pix++ = (uint8_t)g;
+					*pix++ = (uint8_t)b;
+				}
+			}
+		} else if (JD_FORMAT != 2) {
             for (iy = 0; iy < my; iy++) {
                 pc = py = jd->mcubuf;
-                if (my == 16) { /* Double block height? */
+                if (jd->secondary_blocks == 2) { /* Full-resolution 8x16 planes */
+                    pc += chroma_stride + iy * 8;
+                } else if (my == 16) {
                     pc += 64 * 4 + (iy >> 1) * 8;
                     if (iy >= 8)
                         py += 64;
@@ -838,7 +863,7 @@ static JRESULT mcu_output (
                 py += iy * 8;
                 for (ix = 0; ix < mx; ix++) {
                     cb = pc[0]; /* Get Cb/Cr component and remove offset */
-                    cr = pc[64];
+                    cr = pc[chroma_stride];
                     if (mx == 16) { /* Double block width? */
                         if (ix == 8)
                             py += 64 - 8; /* Jump to next block if double block heigt */
@@ -863,7 +888,7 @@ static JRESULT mcu_output (
         } else {	/* Monochrome output (build a grayscale MCU from Y comopnent) */
 			for (iy = 0; iy < my; iy++) {
 				py = jd->mcubuf + iy * 8;
-				if (my == 16) {		/* Double block height? */
+				if (mx == 16 && my == 16) {		/* Double block height? */
 					if (iy >= 8) py += 64;
 				}
 				for (ix = 0; ix < mx; ix++) {
@@ -880,7 +905,7 @@ static JRESULT mcu_output (
 		}
 
 		/* Descale the MCU rectangular if needed */
-		if (JD_USE_SCALE && jd->scale) {
+		if (JD_USE_SCALE && jd->scale && !dc_only) {
 			unsigned int x, y, r, g, b, s, w, a;
 			uint8_t *op;
 
@@ -916,12 +941,14 @@ static JRESULT mcu_output (
 
 		/* Build a 1/8 descaled RGB MCU from discrete comopnents */
 		pix = (uint8_t*)jd->workbuf;
-		pc = jd->mcubuf + mx * my;
-		cb = pc[0] - 128;		/* Get Cb/Cr component and restore right level */
-		cr = pc[64] - 128;
 		for (iy = 0; iy < my; iy += 8) {
-			py = jd->mcubuf;
-			if (iy == 8) py += 64 * 2;
+			py = jd->mcubuf + iy * mx;
+			if (JD_FORMAT != 2) {
+				pc = jd->mcubuf + mx * my;
+				if (jd->secondary_blocks == 2) pc += iy * 8;
+				cb = pc[0] - 128;
+				cr = pc[chroma_stride] - 128;
+			}
 			for (ix = 0; ix < mx; ix += 8) {
 				yy = *py;	/* Get Y component */
 				py += 64;
@@ -991,7 +1018,7 @@ JRESULT jd_prepare (
 	void* dev				/* I/O device identifier for the session */
 )
 {
-	uint8_t *seg, b;
+	uint8_t *seg, b, component_id[3] = {0};
 	uint16_t marker;
 	unsigned int n, i, ofs;
 	size_t len;
@@ -1028,21 +1055,24 @@ JRESULT jd_prepare (
 			if (len > JD_SZBUF) return JDR_MEM2;
 			if (jd->infunc(jd, seg, len) != len) return JDR_INP;	/* Load segment data */
 
+			if (len < 6 || len != 6U + 3U * seg[5]) return JDR_FMT1;
 			jd->width = LDB_WORD(&seg[3]);		/* Image width in unit of pixel */
 			jd->height = LDB_WORD(&seg[1]);		/* Image height in unit of pixel */
 			jd->ncomp = seg[5];					/* Number of color components */
-			if (jd->ncomp != 3 && jd->ncomp != 1) return JDR_FMT3;	/* Err: Supports only Grayscale and Y/Cb/Cr */
+			if (jd->ncomp != 3 && jd->ncomp != 1) return JDR_FMT3;	/* Err: Supports only grayscale and three components */
 
-			/* Check each image component */
+			/* Equal 1x2 factors encode 4:4:4 as an 8x16 MCU, not two 8x8 MCUs. */
+			jd->secondary_blocks = (jd->ncomp == 3 && seg[7] == 0x12) ? 2 : 1;
+			jd->rgb = jd->ncomp == 3 && seg[6] == 'R' && seg[9] == 'G' && seg[12] == 'B';
+			if (jd->rgb && seg[7] != 0x11) return JDR_FMT3;
 			for (i = 0; i < jd->ncomp; i++) {
 				b = seg[7 + 3 * i];							/* Get sampling factor */
-				if (i == 0) {	/* Y component */
-					if (b != 0x11 && b != 0x22 && b != 0x21) {	/* Check sampling factor */
-						return JDR_FMT3;					/* Err: Supports only 4:4:4, 4:2:0 or 4:2:2 */
-					}
+				component_id[i] = seg[6 + 3 * i];
+				if (i == 0) {
+					if (b != 0x11 && b != 0x22 && b != 0x21 && jd->secondary_blocks != 2) return JDR_FMT3;
 					jd->msx = b >> 4; jd->msy = b & 15;		/* Size of MCU [blocks] */
-				} else {		/* Cb/Cr component */
-					if (b != 0x11) return JDR_FMT3;			/* Err: Sampling factor of Cb/Cr must be 1 */
+				} else if (b != (jd->secondary_blocks == 2 ? 0x12 : 0x11)) {
+					return JDR_FMT3;
 				}
 				jd->qtid[i] = seg[8 + 3 * i];				/* Get dequantizer table ID for this component */
 				if (jd->qtid[i] > 3) return JDR_FMT3;		/* Err: Invalid ID */
@@ -1079,11 +1109,14 @@ JRESULT jd_prepare (
 			if (!jd->width || !jd->height) return JDR_FMT1;	/* Err: Invalid image size */
 			if (seg[0] != jd->ncomp) return JDR_FMT3;		/* Err: Wrong color components */
 
-			/* Check if all tables corresponding to each components have been loaded */
+			if (len != 4U + 2U * jd->ncomp) return JDR_FMT1;
+			/* T.81 B.2.3: table selectors follow scan IDs. Only frame order is supported. */
 			for (i = 0; i < jd->ncomp; i++) {
+				if (seg[1 + 2 * i] != component_id[i]) return JDR_FMT3;
 				b = seg[2 + 2 * i];	/* Get huffman table ID */
 				if (b != 0x00 && b != 0x11)	return JDR_FMT3;	/* Err: Different table number for DC/AC element */
-				n = i ? 1 : 0;							/* Component class */
+				n = b >> 4;
+				jd->htid[i] = (uint8_t)n;
 				if (!jd->huffbits[n][0] || !jd->huffbits[n][1]) {	/* Check huffman table for this component */
 					return JDR_FMT1;					/* Err: Nnot loaded */
 				}
@@ -1099,7 +1132,7 @@ JRESULT jd_prepare (
 			if (len < 256) len = 256;					/* but at least 256 byte is required for IDCT */
 			jd->workbuf = alloc_pool(jd, len);			/* and it may occupy a part of following MCU working buffer for RGB output */
 			if (!jd->workbuf) return JDR_MEM1;			/* Err: not enough memory */
-			jd->mcubuf = alloc_pool(jd, (n + 2) * 64 * sizeof (jd_yuv_t));	/* Allocate MCU working buffer */
+			jd->mcubuf = alloc_pool(jd, (n + 2 * jd->secondary_blocks) * 64 * sizeof (jd_yuv_t));	/* Allocate MCU working buffer */
 			if (!jd->mcubuf) return JDR_MEM1;			/* Err: not enough memory */
 
 			/* Align stream read offset to JD_SZBUF */
